@@ -14,6 +14,7 @@ const state = {
   followLatest: {}, wordBusy: false,
   contactList: {...(initialPreferences.contact_list || {only_with_messages: true, sort: "recent"})},
   panelTouched: false, finishedTask: "", saveTimer: null, savePromise: null, saving: false, saveAgain: false,
+  updatePending: false, updateBaseline: null,
 };
 const contactPicker = {items: [], index: -1};
 const number = value => Number(value || 0).toLocaleString("zh-CN");
@@ -55,26 +56,28 @@ function recentRange(bounds) {
 function palette() {
   const dark = document.documentElement.dataset.theme === "dark";
   return dark ?
-    {background: "#0e1117", surface: "#262730", text: "#fafafa", grid: "#343946", border: "#515b78", mine: "#8193ff", other: "#c4dd58", total: "#a4aecb"} :
-    {background: "#ffffff", surface: "#f0f2f6", text: "#31333f", grid: "#e5e7eb", border: "#d5dae3", mine: "#5266ce", other: "#7b9424", total: "#68738f"};
+    {background: "#151a18", surface: "#1b211e", text: "#edf3f0", grid: "#2a332f", border: "#3a4640", mine: "#3dd598", other: "#f0a35e", total: "#93a099"} :
+    {background: "#ffffff", surface: "#f7f9f8", text: "#1d2429", grid: "#edf2f0", border: "#dfe6e3", mine: "#0b9d6b", other: "#e88a3d", total: "#73807a"};
 }
 function layout(height = 450) {
   const colors = palette();
   return {
     height, paper_bgcolor: colors.background, plot_bgcolor: colors.background,
-    font: {color: colors.text, family: "Microsoft YaHei, sans-serif"},
-    margin: {l: 58, r: 30, t: 38, b: 25},
+    font: {color: colors.text, family: "Microsoft YaHei, PingFang SC, sans-serif", size: 14},
+    margin: {l: 66, r: 34, t: 40, b: 28},
     dragmode: "pan", hovermode: "x unified",
-    xaxis: {showgrid: false, zeroline: false},
-    yaxis: {fixedrange: true, gridcolor: colors.grid, zerolinecolor: colors.grid, rangemode: "tozero"},
-    legend: {orientation: "h", x: .5, xanchor: "center", y: 1.13},
-    hoverlabel: {bgcolor: colors.surface, bordercolor: colors.border, font: {color: colors.text}},
+    xaxis: {showgrid: false, zeroline: false, tickfont: {size: 13}},
+    yaxis: {fixedrange: true, gridcolor: colors.grid, zerolinecolor: colors.grid, rangemode: "tozero", tickfont: {size: 13}},
+    legend: {orientation: "h", x: .5, xanchor: "center", y: 1.13, font: {size: 13}},
+    hoverlabel: {bgcolor: colors.surface, bordercolor: colors.border, font: {color: colors.text, size: 13}},
   };
 }
 function dateAxis(name, data) {
   const colors = palette();
   return {
-    type: "date", tickformat: "%m/%d", showgrid: false, zeroline: false,
+    type: "date", tickformat: "%m/%d", ticklabelmode: "period",
+    nticks: Math.max(2, Math.min(8, data.dates?.length || 2)),
+    tickfont: {size: 13}, showgrid: false, zeroline: false,
     range: safeRange(state.viewports[name] || (name === "cumulative" ? data.bounds : null), data.bounds, name === "hourly" ? DAY : 1),
     minallowed: data.bounds[0], maxallowed: data.bounds[1],
     rangeslider: {visible: true, thickness: .1, bgcolor: colors.surface, bordercolor: colors.border,
@@ -199,19 +202,19 @@ function renderSummary(data) {
     ["最活跃小时段", s.busiest_hour == null ? "—" :
       String(s.busiest_hour).padStart(2, "0") + ":00–" + String(s.busiest_hour + 1).padStart(2, "0") + ":00"]]);
   $("sender-note").textContent = data.system_count || data.unknown_count ?
-    "总消息包含 " + number(data.system_count) + " 条系统消息、" + number(data.unknown_count) + " 条发送者未识别消息，不计入双方发送数量。" : "";
+    "含 " + number(data.system_count) + " 条系统消息、" + number(data.unknown_count) + " 条未识别消息，未计入双方发送。" : "";
   metric("reference-metrics", [["引用次数", number(data.references.total)], ["我引用", number(data.references.mine)], ["对方引用", number(data.references.other)]]);
   renderMessageTypes(data.types);
   renderTextStatistics(data.text_stats);
   table("longest-table", ["排名", "字符数", "发送者", "时间", "内容"], data.longest, "所选日期范围内没有可解析的文字消息。");
   $("longest-count").textContent = data.longest.length + " 条";
   const available = data.available;
-  $("available-range").textContent = data.empty ? "该联系人在当前副本中没有可用聊天记录。" :
-    "已读取 " + available.shards + " 个消息分片；该联系人的可用记录：" + available.first + " 至 " + available.last + "，共 " + number(available.count) + " 条。";
+  $("available-range").textContent = data.empty ? "该联系人暂无聊天记录。" :
+    "聊天记录：" + available.first + " 至 " + available.last + " · 共 " + number(available.count) + " 条";
   $("analysis-warnings").replaceChildren();
   const warnings = [...data.warnings];
   if (!data.empty && (state.dates.global.start < available.first || state.dates.global.end > available.last)) {
-    warnings.push("超出该联系人可用记录范围的日期没有可统计数据；副本复制时间与聊天记录日期不同。");
+    warnings.push("所选日期超出记录范围，超出部分没有数据。");
   }
   for (const warning of warnings) {
     const div = document.createElement("div");
@@ -226,12 +229,36 @@ function renderSummary(data) {
   });
   renderActivityNote(data.charts.daily.period);
 }
+function renderUpdateSummary(data) {
+  const target = $("update-summary");
+  const copied = state.status?.active?.copied_at ?
+    state.status.active.copied_at.replace("T", " ").slice(0, 16) : "";
+  const parts = [];
+  if (data.empty) {
+    parts.push("该联系人暂无聊天记录");
+  } else {
+    const available = data.available;
+    const baseline = state.updateBaseline;
+    if (baseline && baseline.username === state.username && Number.isFinite(baseline.count)) {
+      const added = available.count - baseline.count;
+      if (added > 0) parts.push("当前联系人新增 " + number(added) + " 条");
+      else if (added === 0) parts.push("当前联系人没有新增消息");
+      else parts.push("当前联系人现有 " + number(available.count) + " 条");
+    } else {
+      parts.push("当前联系人共 " + number(available.count) + " 条");
+    }
+    parts.push("记录截止 " + available.last);
+  }
+  if (copied) parts.push("副本复制于 " + copied);
+  target.textContent = "本次更新：" + parts.join(" · ");
+  target.hidden = false;
+}
 function renderActivityNote(period = state.data?.charts.daily.period) {
   $("activity-note").hidden = !state.activityVisible;
   $("activity-note").className = period ? "success" : "muted small";
   $("activity-note").textContent = period ?
-    "持续高活跃：" + period.start + " 至 " + period.end + "（" + period.days + " 天），双方共 " + number(period.message_count) + " 条消息。" :
-    "当前范围未识别出明显的持续高活跃区间。";
+    "高活跃：" + period.start + " 至 " + period.end + "（" + period.days + " 天），共 " + number(period.message_count) + " 条消息。" :
+    "当前范围没有明显的高活跃区间。";
 }
 function emptyChart(id) {
   const gd = $(id);
@@ -249,13 +276,13 @@ async function renderTrend(name, data) {
   const traces = ["我", "对方", "总计"].map((sender, index) => ({
     type: "scatter", mode: "lines+markers", name: sender, x: data.dates, y: data.counts[sender],
     line: {color: [colors.mine, colors.other, colors.total][index], width: 2, shape: name === "cumulative" ? "linear" : "spline", smoothing: .5},
-    marker: {size: 4}, fill: index === 2 ? "tozeroy" : "none", fillcolor: "rgba(113,131,236,.16)",
+    marker: {size: 4}, fill: index === 2 ? "tozeroy" : "none", fillcolor: "rgba(11,157,107,.10)",
     hovertemplate: sender + "：%{y:,.0f} 条<extra></extra>",
   }));
   const figure = layout(480);
   figure.xaxis = dateAxis(name, data);
   figure.xaxis.hoverformat = "%Y-%m-%d";
-  figure.yaxis.title = {text: name === "cumulative" ? "累计消息数量" : "消息数量"};
+  figure.yaxis.title = {text: name === "cumulative" ? "累计消息数量" : "消息数量", font: {size: 13}};
   figure.uirevision = state.account + state.username + name + JSON.stringify(state.dates[name]);
   if (name === "daily" && data.period) {
     figure.shapes = [{type: "rect", xref: "x", yref: "paper", x0: data.period.start,
@@ -375,8 +402,8 @@ async function renderHourly(data) {
   const figure = layout(510);
   figure.showlegend = false;
   figure.hovermode = "closest";
-  figure.xaxis = {title: {text: "小时"}, dtick: 1, fixedrange: true, showgrid: false, anchor: "y"};
-  figure.yaxis = {...figure.yaxis, title: {text: "消息数量"}, domain: [.43, 1]};
+  figure.xaxis = {title: {text: "小时", font: {size: 13}}, dtick: 1, fixedrange: true, showgrid: false, anchor: "y", tickfont: {size: 12.5}};
+  figure.yaxis = {...figure.yaxis, title: {text: "消息数量", font: {size: 13}}, domain: [.43, 1]};
   figure.xaxis2 = {...axis, anchor: "y2"};
   figure.yaxis2 = {domain: [.09, .24], fixedrange: true, showgrid: false, showticklabels: false, zeroline: false};
   const gd = $("hourly-chart");
@@ -387,12 +414,13 @@ async function renderHourly(data) {
 async function renderHeatmap(data) {
   const figure = layout(330);
   figure.hovermode = "closest"; figure.margin.t = 10;
-  figure.xaxis = {title: {text: "小时"}, dtick: 1, showgrid: false, fixedrange: true};
-  figure.yaxis = {autorange: "reversed", fixedrange: true};
+  figure.xaxis = {title: {text: "小时", font: {size: 13}}, dtick: 1, showgrid: false, fixedrange: true, tickfont: {size: 12.5}};
+  figure.yaxis = {autorange: "reversed", fixedrange: true, tickfont: {size: 13}};
   await Plotly.react($("heatmap-chart"), [{
     type: "heatmap", z: data.counts, x: Array.from({length: 24}, (_, i) => i),
     y: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"], colorscale: "Reds", zmin: 0,
-    colorbar: {title: {text: "消息数"}}, hovertemplate: "%{y} %{x}:00<br>%{z} 条<extra></extra>",
+    colorbar: {title: {text: "消息数", font: {size: 13}}, tickfont: {size: 12.5}},
+    hovertemplate: "%{y} %{x}:00<br>%{z} 条<extra></extra>",
   }], figure, {responsive: true, displayModeBar: false, displaylogo: false});
 }
 async function renderCharts() {
@@ -416,6 +444,7 @@ function updateDisabled() {
   const status = state.status;
   document.querySelectorAll("[data-operation]").forEach(button => { button.disabled = state.busy; });
   $("refresh").disabled = state.busy || !status?.active.valid || !!status?.active.reference_test;
+  $("verify").disabled = state.busy || !status?.active.valid;
   $("reinitialize").disabled = state.busy || !status?.active.valid;
   $("copy").disabled = state.busy || !state.inspected;
   const pending = status?.pending;
@@ -428,6 +457,9 @@ function updateDisabled() {
   if (state.busy) closeContactPicker();
   document.querySelectorAll("input[type=date]").forEach(input => { input.disabled = state.busy; });
   document.querySelectorAll("[data-select-dates]").forEach(button => {
+    button.disabled = state.busy || !state.data || state.data.empty;
+  });
+  document.querySelectorAll("[data-quick-days]").forEach(button => {
     button.disabled = state.busy || !state.data || state.data.empty;
   });
   document.querySelectorAll("[data-follow-latest]").forEach(input => {
@@ -484,6 +516,14 @@ function selectAllDates(name) {
   const end = available.last > state.status.today ? state.status.today : available.last;
   return applyDateRange(name, available.first, end, true, true);
 }
+function applyQuickRange(days) {
+  if (!state.data || state.data.empty || state.busy) return;
+  const available = state.data.available;
+  const end = available.last > state.status.today ? state.status.today : available.last;
+  const start = iso(Math.max(millis(available.first), millis(end) - (days - 1) * DAY)).slice(0, 10);
+  if (start > end) return;
+  return applyDateRange("global", start, end, true, false);
+}
 function setFollowLatest(name, enabled) {
   const names = name === "global" ? ["global", ...chartNames] : [name];
   names.forEach(scope => { state.followLatest[scope] = enabled; });
@@ -496,7 +536,7 @@ async function loadAnalysis() {
   const serial = ++state.analysisSerial;
   state.loadingAnalysis = true;
   $("loading").hidden = false;
-  $("loading").textContent = "正在加载该联系人的分片与统计……";
+  $("loading").textContent = "正在加载聊天记录…";
   try {
     const username = state.username;
     const oldEnd = state.dataUsername === username && !state.data?.empty ? state.data?.available.last : null;
@@ -523,6 +563,11 @@ async function loadAnalysis() {
     $("analysis").hidden = false;
     $("analysis-content").hidden = false;
     renderSummary(data);
+    if (state.updatePending) {
+      renderUpdateSummary(data);
+      state.updatePending = false;
+      state.updateBaseline = null;
+    }
     await renderCharts();
     if (serial === state.analysisSerial) {
       state.loadingAnalysis = false;
@@ -596,6 +641,9 @@ function pickContact(username) {
   if (state.busy) return;
   if (username === state.username) { closeContactPicker(); return; }
   say("");
+  state.updatePending = false;
+  state.updateBaseline = null;
+  $("update-summary").hidden = true;
   chooseContact(username);
 }
 function listedContacts(search = "") {
@@ -692,12 +740,12 @@ async function loadContacts(preserve = false) {
   state.contacts = response.contacts;
   state.contactsLoaded = true;
   updateDisabled();
-  if (!state.contacts.length) { $("analysis").hidden = true; say("当前副本中没有找到通讯录好友。"); return; }
+  if (!state.contacts.length) { $("analysis").hidden = true; say("没有找到通讯录好友。"); return; }
   const eligible = listedContacts();
   if (!eligible.length) {
     state.username = ""; state.data = null; state.dataUsername = "";
     $("analysis").hidden = false; $("analysis-content").hidden = true;
-    $("available-range").textContent = "当前没有可读取聊天记录的好友，可关闭上方筛选查看全部通讯录。";
+    $("available-range").textContent = "当前筛选下没有可读取记录，可切换筛选查看全部好友。";
     $("analysis-warnings").replaceChildren(); closeContactPicker(); updateDisabled();
     return;
   }
@@ -706,7 +754,7 @@ async function loadContacts(preserve = false) {
   if (!validCurrent) {
     const remembered = state.preferences.remember.contact ?
       state.preferences.accounts?.[state.account]?.selected_contact : "";
-    if (remembered && !eligible.some(contact => contact.username === remembered)) say("上次选择的联系人不在当前列表中，已选择默认联系人。");
+    if (remembered && !eligible.some(contact => contact.username === remembered)) say("上次选择的好友不在列表中，已切换。");
     username = eligible.some(contact => contact.username === remembered) ? remembered : eligible[0].username;
   }
   await chooseContact(username, validCurrent);
@@ -718,17 +766,17 @@ function renderStatus(status) {
   if (!$("version").value) $("version").value = status.version || active.version || "4.1.13.65";
   $("auto-version").textContent = "自动检测：" + (status.version || "未能识别，请手动输入");
   $("version-warning").hidden = $("version").value === status.verified_version;
-  $("database-badge").textContent = state.busy ? "处理中…" : active.valid ? "分析副本可用" : "需要初始化";
-  $("workspace-status").textContent = active.valid ? "分析副本可用" : active.error || "尚无有效分析副本";
-  $("workspace-status").className = active.valid ? "success" : "notice";
+  $("database-badge").textContent = state.busy ? "处理中…" : active.valid ? "已就绪" : "未初始化";
+  $("workspace-status").textContent = active.valid ? "数据已就绪" : active.error || "尚未初始化";
+  $("workspace-status").className = active.valid ? "panel-status success" : "panel-status notice";
   $("source-path").textContent = active.source ? "原始路径：" + active.source : "";
-  $("workspace-path").textContent = active.path ? "工作副本：" + active.path : "";
-  $("copied-at").textContent = active.copied_at ? "复制时间：" + active.copied_at.replace("T", " ") + " · 数据版本：" + active.version : "";
-  $("copy-note").textContent = active.copied_at ? "分析副本复制于 " + active.copied_at.replace("T", " ") + "（本机时间）。数据需要手动更新；截止日期停在记录末尾时会自动跟随新记录。" : "";
-  $("database-count").textContent = "数据库状态 · " + (active.databases?.length || 0) + " 个库检查通过";
+  $("workspace-path").textContent = active.path ? "副本路径：" + active.path : "";
+  $("copied-at").textContent = active.copied_at ? "副本复制时间：" + active.copied_at.replace("T", " ") + " · 版本 " + active.version : "";
+  $("copy-note").textContent = active.copied_at ? "副本复制时间：" + active.copied_at.replace("T", " ") + "；不随微信实时更新，最新消息可能尚未写入。" : "";
+  $("database-count").textContent = "数据库状态 · " + (active.databases?.length || 0) + " 个库已通过";
   $("database-list").replaceChildren();
   for (const name of active.databases || []) {
-    const item = document.createElement("li"); item.textContent = "✓ " + name + " integrity_check = ok"; $("database-list").append(item);
+    const item = document.createElement("li"); item.textContent = "✓ " + name; $("database-list").append(item);
   }
   if (!$("data-path").value && active.source && !active.reference_test) $("data-path").value = active.source;
   $("initialization").hidden = active.valid && !state.initializing;
@@ -753,7 +801,7 @@ function renderStatus(status) {
   const task = status.task;
   if (task && (task.state === "running" || task.action !== "validate")) {
     $("task-panel").hidden = false;
-    const labels = {validate: "验证分析副本", copy: "创建分析副本", extract: "提取数据库密钥", decrypt: "解密数据库", refresh: "更新聊天记录"};
+    const labels = {validate: "验证分析副本", copy: "创建分析副本", extract: "提取数据库密钥", decrypt: "解密数据库", refresh: "更新聊天记录", verify: "完整校验"};
     $("task-title").textContent = (labels[task.action] || "数据库任务") + " · " + ({running: "进行中", complete: "已完成", failed: "失败"}[task.state]);
     $("task-progress").textContent = [...task.messages, task.error].filter(Boolean).join("\n");
   } else $("task-panel").hidden = true;
@@ -765,13 +813,22 @@ async function pollStatus() {
     renderStatus(status);
     const task = status.task;
     const completedUpdate = task?.state === "complete" && state.finishedTask !== task.id && ["decrypt", "refresh"].includes(task.action);
+    const completedVerify = task?.state === "complete" && state.finishedTask !== task.id && task.action === "verify";
     if (task && task.state !== "running" && state.finishedTask !== task.id) {
       state.finishedTask = task.id;
-      if (task.state === "failed") say(task.error, true);
-      if (completedUpdate) {
-        state.initializing = false; $("initialization").hidden = true;
-        say("分析副本已更新；开启跟随的日期范围会自动延长，固定的历史范围保持不变。");
+      if (task.state === "failed") {
+        if (["decrypt", "refresh"].includes(task.action)) {
+          state.updatePending = false;
+          state.updateBaseline = null;
+        }
+        say(task.error, true);
       }
+      if (completedUpdate) {
+        state.updatePending = true;
+        state.initializing = false; $("initialization").hidden = true;
+        say("更新完成。");
+      }
+      if (completedVerify) say("完整校验通过，数据库完整性检查正常。");
     }
     const needsContacts = (!state.contacts.length && !state.contactsLoaded) || accountChanged || completedUpdate;
     if (status.active.valid && !state.busy && needsContacts) {
@@ -779,6 +836,11 @@ async function pollStatus() {
         state.dates = {}; state.viewports = {}; state.username = "";
         state.data = null; state.dataUsername = ""; $("contact-search").value = "";
         state.followLatest = {}; state.contactsLoaded = false;
+        if (!completedUpdate) {
+          state.updatePending = false;
+          state.updateBaseline = null;
+        }
+        $("update-summary").hidden = true;
       }
       state.account = status.active.account;
       await loadContacts(!accountChanged && !!state.username);
@@ -818,6 +880,17 @@ function savePreferences() {
 async function startTask(action) {
   try {
     if (state.busy) return;
+    if (action === "refresh") {
+      state.updateBaseline = state.data && state.dataUsername === state.username
+        ? {username: state.username, count: state.data.available.count, last: state.data.available.last}
+        : null;
+      state.updatePending = false;
+      $("update-summary").hidden = true;
+    } else if (action === "decrypt") {
+      state.updateBaseline = null;
+      state.updatePending = false;
+      $("update-summary").hidden = true;
+    }
     state.busy = true; updateDisabled(); say("");
     const task = await api("/api/tasks", "POST", {action, version: $("version").value.trim(), source: $("data-path").value.trim()});
     state.status.task = task; renderStatus(state.status);
@@ -855,6 +928,7 @@ function installEvents() {
   });
   ["copy", "extract", "decrypt"].forEach(action => { $(action).addEventListener("click", () => startTask(action)); });
   $("refresh").addEventListener("click", () => startTask("refresh"));
+  $("verify").addEventListener("click", () => startTask("verify"));
   $("reinitialize").addEventListener("click", () => {
     state.initializing = true; $("initialization").hidden = false; $("database-panel").open = true; state.panelTouched = true;
   });
@@ -873,6 +947,15 @@ function installEvents() {
   });
   document.querySelectorAll("[data-select-dates]").forEach(button => {
     button.addEventListener("click", () => selectAllDates(button.dataset.selectDates));
+  });
+  document.querySelectorAll("[data-quick-days]").forEach(button => {
+    button.addEventListener("click", () => applyQuickRange(Number(button.dataset.quickDays)));
+  });
+  document.querySelectorAll("[data-nav-target]").forEach(link => {
+    link.addEventListener("click", () => {
+      const target = $(link.dataset.navTarget);
+      if (target?.tagName === "DETAILS") target.open = true;
+    });
   });
   document.querySelectorAll("[data-follow-latest]").forEach(input => {
     input.addEventListener("change", () => setFollowLatest(input.dataset.followLatest, input.checked));

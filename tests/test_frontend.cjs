@@ -36,7 +36,7 @@ function setup() {
   });
   vm.runInContext(script.slice(0, script.lastIndexOf("installEvents();")), context);
   vm.runInContext("renderSummary = () => {}; renderCharts = async () => {}; scheduleSave = () => {};", context);
-  const functions = vm.runInContext("({state, extendDateRanges, resolveFollowing, loadAnalysis, selectAllDates, setFollowLatest, applyDateRange, listedContacts, loadContacts, chooseContact, changeIgnoredWord, renderTrend, pollStatus})", context);
+  const functions = vm.runInContext("({state, extendDateRanges, resolveFollowing, loadAnalysis, selectAllDates, setFollowLatest, applyDateRange, applyQuickRange, renderUpdateSummary, listedContacts, loadContacts, chooseContact, changeIgnoredWord, renderTrend, pollStatus})", context);
   Object.assign(functions.state, {
     account: "synthetic_account", username: "synthetic_user", dataUsername: "synthetic_user",
     status: {today: "2026-10-07", active: {valid: true}},
@@ -118,6 +118,35 @@ test("全选统一日期同步各图，本图全选只更新本图并展开完�
   assert.deepEqual(plain(specific.state.viewports.daily), ["2026-09-01", "2026-10-02T23:59:59.999"]);
 });
 
+test("快捷日期同步统一范围和图表", async () => {
+  const h = setup();
+  h.replies.push(available("2026-10-02"));
+  await h.applyQuickRange(7);
+  assert.equal(h.state.dates.global.start, "2026-09-26");
+  assert.equal(h.state.dates.daily.start, "2026-09-26");
+  assert.equal(h.state.dates.hourly.end, "2026-10-02");
+  assert.equal(h.state.followLatest.global, false);
+  assert.deepEqual(plain(h.state.viewports.daily), ["2026-09-26", "2026-10-02T23:59:59.999"]);
+
+  const clamped = setup();
+  clamped.replies.push(available("2026-10-02"));
+  await clamped.applyQuickRange(90);
+  assert.equal(clamped.state.dates.global.start, "2026-09-01");
+});
+
+test("更新摘要说明新增数量、记录截止和复制时间", () => {
+  const h = setup();
+  h.state.status.active.copied_at = "2026-10-02T12:30:00";
+  h.state.updateBaseline = {username: "synthetic_user", count: 2, last: "2026-09-01"};
+  const data = available("2026-10-07");
+  data.available.count = 5;
+  h.renderUpdateSummary(data);
+  const text = h.element("update-summary").textContent;
+  assert.match(text, /当前联系人新增 3 条/);
+  assert.match(text, /记录截止 2026-10-07/);
+  assert.match(text, /副本复制于 2026-10-02 12:30/);
+});
+
 test("新范围请求失败或被更新请求替代时不提交旧响应", async () => {
   const h = setup();
   const before = plain(h.state.dates);
@@ -180,7 +209,7 @@ test("累计图使用直线、默认完整显示，缩放和主题不改变累�
   assert.equal(h.state.viewports.daily, undefined);
   h.context.document.documentElement.dataset.theme = "dark";
   await h.renderTrend("cumulative", data);
-  assert.equal(gd.layout.paper_bgcolor, "#0e1117");
+  assert.equal(gd.layout.paper_bgcolor, "#151a18");
   assert.deepEqual(gd.traces[2].y, [2, 2, 4]);
   assert.equal(gd.layout.xaxis.range[0], "2026-09-15T00:00:00.000Z");
   assert.equal(h.requests.length, 0);

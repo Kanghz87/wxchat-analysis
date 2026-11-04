@@ -152,7 +152,7 @@ class Service:
         if self.tasks.busy:
             raise BusyError("已有任务正在运行，请等待完成。")
         action = payload.get("action")
-        if action not in ("copy", "extract", "decrypt", "refresh"):
+        if action not in ("copy", "extract", "decrypt", "refresh", "verify"):
             raise UserError("未知的数据库操作。")
         version = payload.get("version") or self.version or VERIFIED_VERSION
         if not isinstance(version, str) or len(version) > 50:
@@ -178,6 +178,12 @@ class Service:
                         unresolved = [name for name, raw in databases.items() if not verify_key(keys.get(name, b""), raw)]
                         if unresolved:
                             raise UserError("以下数据库未找到有效 key：" + "、".join(unresolved))
+                    elif action == "verify":
+                        if not self.active_info["valid"]:
+                            raise UserError("当前没有可校验的分析副本。")
+                        validate_workspace(self.root / "active", progress, force=True)
+                        self._activate(verify=False)
+                        progress("完整校验通过。")
                     elif action == "decrypt":
                         decrypt_workspace(pending, progress)
                         load_contacts(pending / "decrypted" / "contact.db")

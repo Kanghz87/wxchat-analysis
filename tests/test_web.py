@@ -213,6 +213,19 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.service.active_info["valid"])
         self.assertEqual(self.client.post("/api/analysis", json={"username": "synthetic_user"}).get_json()["metrics"]["total"], 4)
 
+    def test_full_verify_task_runs_forced_validation(self):
+        with patch("web.service.validate_workspace") as validate:
+            response = self.client.post("/api/tasks", json={"action": "verify"})
+            self.assertEqual(response.status_code, 202)
+            for _ in range(200):
+                if not self.service.tasks.busy:
+                    break
+                time.sleep(.01)
+        self.assertEqual(self.service.tasks.snapshot()["state"], "complete")
+        self.assertTrue(self.service.active_info["valid"])
+        validate.assert_called_once()
+        self.assertTrue(validate.call_args.kwargs.get("force"))
+
     def test_copy_extract_decrypt_end_to_end_preserves_preferences_and_source(self):
         source = Path(self.service.active_info["source"])
         (source / "contact").mkdir(parents=True)

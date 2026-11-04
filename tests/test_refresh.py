@@ -108,6 +108,13 @@ class RefreshTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 validate_workspace(self.active)
 
+    def test_force_validation_ignores_cache(self) -> None:
+        with patch("core.key_extract.verify_key", return_value=True):
+            validate_workspace(self.active)
+        with patch("core.workspace.file_hash", side_effect=AssertionError("应强制全量校验")):
+            with self.assertRaises(AssertionError):
+                validate_workspace(self.active, force=True)
+
     def test_refresh_reuses_keys_and_reloads_new_messages(self) -> None:
         self.append_message()
         original = self.fingerprint(self.source)

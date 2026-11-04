@@ -156,14 +156,14 @@ def load_keys(folder: Path) -> dict[str, bytes]:
         raise UserError("工作区密钥文件缺失或无效，请重新提取数据库密钥。") from None
 
 
-def validate_workspace(folder: Path, progress: Progress = lambda _: None) -> None:
+def validate_workspace(folder: Path, progress: Progress = lambda _: None, force: bool = False) -> None:
     from core.decrypt import check_integrity
     from core.key_extract import verify_key
 
     manifest = read_manifest(folder)
     if manifest.get("stage") != "ready":
         raise UserError("工作区尚未完成解密。")
-    if validation_is_current(folder):
+    if not force and validation_is_current(folder):
         progress("快速校验通过：工作区文件未发生变化。")
         return
     keys = load_keys(folder)
