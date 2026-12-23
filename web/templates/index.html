@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script id="initial-preferences" type="application/json">{{ preferences | tojson }}</script>
   <script defer src="/assets/plotly.min.js"></script>
+  <script defer src="{{ url_for('static', filename='history.js') }}"></script>
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body>
@@ -90,6 +91,7 @@
 
     <nav class="page-nav" aria-label="页内导航">
       <a href="#overview" data-nav-target="overview">概况</a>
+      <a href="#history" id="calendar-link" data-nav-target="history">日历</a>
       <a href="#trends" data-nav-target="trends">趋势</a>
       <a href="#text-statistics" data-nav-target="text-statistics">文字统计</a>
       <a href="#longest-panel" data-nav-target="longest-panel">最长消息</a>
@@ -130,7 +132,7 @@
           <h2>日期范围</h2>
           <label class="switch"><input id="follow-global" type="checkbox" data-follow-latest="global">跟随最新日期</label>
         </div>
-        <p class="hint">统一范围会同步下方指标和图表；每张图也可以单独调整。</p>
+        <p class="hint">统一范围同步概况、消息类型、四张趋势与分布图和最长文字。聊天日历、里程碑和文字统计使用全部可读记录。</p>
         <div class="date-controls" data-range="global">
           <label>起始日期<input id="global-start" type="date" min="1970-01-01"></label>
           <label>结束日期<input id="global-end" type="date" min="1970-01-01"></label>
@@ -144,6 +146,22 @@
         <div id="metrics" class="metrics"></div>
         <div id="peak-metrics" class="metrics two"></div>
         <p id="sender-note" class="muted small"></p>
+      </section>
+
+      <section id="history" class="section">
+        <div class="range-heading">
+          <h2>聊天日历</h2>
+          <select id="calendar-year" aria-label="日历年份"></select>
+        </div>
+        <p class="hint">按年查看全部可读记录，不受日期筛选影响。点击方格或里程碑查看当天详情。</p>
+        <div class="calendar-scroll"><div id="calendar-grid" role="group" aria-label="每日消息量，方向键切换日期"></div></div>
+        <div class="range-heading small muted">
+          <span id="calendar-summary" aria-live="polite"></span>
+          <span class="calendar-key">少<i></i><i data-level="1"></i><i data-level="2"></i><i data-level="3"></i><i data-level="4"></i>多</span>
+        </div>
+        <h3>聊天里程碑</h3>
+        <div id="milestones"></div>
+        <p class="hint">首次聊天取当前副本的最早记录。里程碑按全部消息累计，包含系统和未识别消息。</p>
       </section>
 
       <section class="section">
@@ -165,7 +183,7 @@
         <div id="activity-note"></div>
         <div class="chart-actions"><button data-viewport="daily" data-range-action="recent">最近一个月</button><button data-viewport="daily" data-range-action="all">显示全部</button></div>
         <div id="daily-chart" class="chart"></div>
-        <p class="hint">滚轮缩放、拖动查看；点击图例中的“高活跃”可隐藏区间。</p>
+        <p class="hint">点击折线上的点查看当天详情。滚轮缩放，拖动平移，点击图例中的“高活跃”可隐藏区间。</p>
         <details class="explain"><summary>高活跃区间怎么算？</summary>
           <p>按七日平均消息量，在当前范围内找出持续高于平常水平、且至少三天较活跃的一段；有多段时取双方消息最多的一段。它只表示聊天热度。</p>
         </details>
@@ -178,7 +196,7 @@
         </div>
         <div class="date-controls" data-range="cumulative"><label>起始日期<input id="cumulative-start" type="date" min="1970-01-01"></label><label>结束日期<input id="cumulative-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="cumulative" title="选择该联系人全部可读取日期，只更新本图">全选</button></div>
         <p id="cumulative-count" class="hint"></p>
-        <p class="hint">从最早记录累计；筛选和缩放只改变显示区间，不会重新归零。</p>
+        <p class="hint">从最早记录累计，筛选和缩放不会重新归零。点击折线上的点查看当天新增的消息。</p>
         <div class="chart-actions"><button data-viewport="cumulative" data-range-action="recent">最近一个月</button><button data-viewport="cumulative" data-range-action="all">显示全部</button></div>
         <div id="cumulative-chart" class="chart"></div>
       </section>
@@ -228,6 +246,22 @@
     </div>
   </section>
 
+  <dialog id="day-dialog" aria-labelledby="day-title">
+    <div class="range-heading">
+      <h2 id="day-title"></h2>
+      <form method="dialog"><button autofocus>关闭</button></form>
+    </div>
+    <p id="day-status" role="status" class="hint"></p>
+    <div id="day-content" hidden>
+      <div id="day-metrics" class="metrics three"></div>
+      <p id="day-note" class="hint"></p>
+      <h3>24 小时消息分布</h3>
+      <div id="day-hours"></div>
+      <h3>消息类型</h3>
+      <div id="day-types" class="table-wrap"></div>
+      <p class="hint">类型统计不含系统、位置和名片。字数只计双方文字正文，不含拍一拍。</p>
+    </div>
+  </dialog>
   <footer>分析副本含聊天记录和密钥，请勿分享或云同步</footer>
 </main>
 </body>

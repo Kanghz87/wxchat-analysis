@@ -10,7 +10,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+import pandas as pd
+
 from tests import test_core as fixtures
+from analysis.basic import chat_history
 from analysis.text_stats import text_statistics
 from core.errors import UserError
 from core.messages import conversation_table
@@ -71,6 +74,38 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.put("/api/preferences", json={}, headers={"Origin": "https://external.example"}).status_code, 403)
         self.assertNotIn("keys", self.client.get("/api/status").get_json()["active"])
         self.assertEqual(self.client.get("/").status_code, 200)
+
+    def test_history_uses_calendar_order_and_exact_milestone_dates(self):
+        dates = ([date(2024, 2, 29)] * 9_000 + [date(2023, 12, 31)] * 999
+                 + [date(2024, 1, 1)] + [date(2025, 1, 1)] * 40_000)
+        history = chat_history(pd.DataFrame({"date": dates}))
+        self.assertEqual(history["days"]["2024-02-29"], 9_000)
+        self.assertEqual([item["date"] for item in history["milestones"]],
+                         ["2023-12-31", "2024-01-01", "2024-02-29", "2025-01-01"])
+        self.assertEqual(chat_history(pd.DataFrame({"date": []}))["days"], {})
+
+    def test_day_details_do_not_tokenize_or_change_full_history(self):
+        def query(**kwargs):
+            return self.client.post("/api/analysis", json={"username": "synthetic_user", **kwargs})
+
+        with patch("web.service.text_statistics") as tokenize:
+            first = query(day="2026-09-01").get_json()
+            self.assertEqual(first["metrics"], {"total": 2, "mine": 1, "other": 1})
+            self.assertEqual(first["characters"]["total"], {"chinese_chars": 2, "all_chars": 3})
+            self.assertEqual(first["hours"], [0] * 22 + [2, 0])
+            self.assertEqual({row["消息类型"] for row in first["types"]}, {"文字", "图片"})
+            second = query(day="2026-09-02").get_json()
+            self.assertEqual(second["characters"]["other"]["all_chars"], 800)
+            self.assertEqual(second["hours"][:2], [1, 1])
+            self.assertNotIn("长文字", str(second))
+            self.assertEqual(query(day="2020-01-01").get_json()["metrics"]["total"], 0)
+            self.assertEqual(query(day="2026-02-30").status_code, 400)
+            tokenize.assert_not_called()
+        filtered = query(**{"global": {"start": "2026-09-02", "end": "2026-09-02"}}).get_json()
+        self.assertEqual(filtered["history"]["days"], {"2026-09-01": 2, "2026-09-02": 2})
+        self.assertEqual(filtered["history"]["milestones"][0], {"target": 1, "date": "2026-09-01"})
+        self.assertIsNone(filtered["history"]["milestones"][1]["date"])
+        self.assertEqual(filtered["text_stats"]["total"]["all_chars"], 805)
 
     def test_cumulative_chart_does_not_reset_when_dates_change(self):
         initial = self.client.post("/api/analysis", json={"username": "synthetic_user"}).get_json()

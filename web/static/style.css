@@ -183,7 +183,7 @@ select { width: auto; }
   color: var(--muted); font-size: 14px; text-decoration: none;
 }
 .page-nav a:hover { color: var(--accent-strong); background: var(--surface); }
-#overview, #trends, #text-statistics, #longest-panel { scroll-margin-top: 64px; }
+#overview, #history, #trends, #text-statistics, #longest-panel { scroll-margin-top: 64px; }
 .quick-ranges { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 13px; }
 .quick-ranges button { padding: 5px 10px; font-size: 14px; background: var(--surface); }
 
@@ -255,6 +255,44 @@ select { width: auto; }
 .range-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .range-heading .switch { font-size: 13px; }
 .section h2 + .hint { margin-top: 4px; }
+
+/* Calendar and daily details */
+#history { --day-1: #bfead6; --day-2: #77d4af; --day-3: #25ad7d; --day-4: #08734f; }
+:root[data-theme="dark"] #history { --day-1: #174c3c; --day-2: #197958; --day-3: #24aa77; --day-4: #69e5ae; }
+#calendar-year { margin: 0; padding: 5px 10px; }
+.calendar-scroll { overflow-x: auto; margin: 12px 0 8px; padding: 3px; }
+#calendar-grid {
+  display: grid; gap: 3px; min-width: 750px; align-items: center;
+  color: var(--muted); font-size: 12px; white-space: nowrap;
+}
+#calendar-grid button, .calendar-key i {
+  padding: 0; width: 100%; aspect-ratio: 1; border: 0; border-radius: 3px;
+  background: var(--shade, var(--surface-strong));
+}
+#history [data-level="1"] { --shade: var(--day-1); }
+#history [data-level="2"] { --shade: var(--day-2); }
+#history [data-level="3"] { --shade: var(--day-3); }
+#history [data-level="4"] { --shade: var(--day-4); }
+#calendar-grid button:is(:hover, :focus-visible) { outline: 2px solid var(--text); outline-offset: 1px; }
+.calendar-key { display: flex; align-items: center; gap: 4px; }
+.calendar-key i { width: 13px; }
+#milestones { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+#milestones button { text-align: left; background: var(--surface); }
+#milestones strong { display: block; font-size: 17px; color: var(--accent-strong); font-variant-numeric: tabular-nums; }
+#milestones button:disabled { opacity: 1; color: var(--muted); }
+#milestones button:disabled strong { font-size: 14px; color: inherit; font-weight: 400; }
+#day-dialog {
+  width: min(760px, 94vw); max-height: 90vh; padding: 20px; color: var(--text);
+  background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
+  overscroll-behavior: contain;
+}
+#day-dialog::backdrop { background: rgba(8, 18, 15, .5); }
+#day-hours { min-height: 210px; }
+@media (max-width: 700px) {
+  #milestones { grid-template-columns: repeat(2, 1fr); }
+  #milestones button { padding: 8px; }
+  #day-dialog { padding: 14px; }
+}
 
 /* Metrics */
 .metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 15px 0; }

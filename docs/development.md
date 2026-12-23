@@ -37,6 +37,7 @@ py -3.12 -m venv .venv
 | `web/service.py`、`web/tasks.py` | 现有缓存、初始化与更新任务协调 |
 | `web/data.py`、`web/preferences.py` | DataFrame 转网页数据、本机偏好保存 |
 | `web/templates/`、`web/static/` | HTML、CSS、原生 JavaScript 和 Plotly 图表 |
+| `web/static/history.js` | 年度日历、里程碑、单日详情与键盘操作 |
 | `legacy/streamlit/` | 保留的备用界面；不承载主网页功能 |
 | `tests/` | 合成数据库、接口、图表状态和兼容界面测试 |
 | `docs/` | 使用说明、开发说明与合成演示截图 |
@@ -82,6 +83,7 @@ workspace/
 - 所有聚合来自同一消息 DataFrame；累计曲线单调不减，日期范围只裁切显示，不重置历史累计。
 - 全历史文字统计与日期 / 缩放解耦；过滤拍一拍、系统和非文字消息，引用只计本次回复。缓存沿用联系人与当前数据版本，不另建持久化分词系统。
 - 四张图的独立日期、全选、跟随最新及偏好记忆保持一致。消息提示使用完整整数，不显示 `k` 缩写。
+- 日历和里程碑基于完整联系人记录，按日期累计。向 `POST /api/analysis` 提交 `username` 和 `day` 时只返回当天汇总，复用当前消息缓存，不触发分词或返回聊天正文。
 
 具体产品口径见 [使用指南](usage.md)。
 

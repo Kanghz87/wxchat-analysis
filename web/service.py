@@ -18,7 +18,7 @@ from core.workspace import (
     create_copy, decrypt_workspace, file_signature, load_keys, promote_pending, raw_databases,
     read_manifest, record_validation, recover_interrupted_promotion, save_keys, validate_workspace,
 )
-from web.data import analysis_data, records
+from web.data import analysis_data, day_details, records
 from web.preferences import Preferences
 from web.tasks import BusyError, Tasks, error_message
 
@@ -140,6 +140,8 @@ class Service:
                 if self_username is None:
                     raise UserError("无法确认本账号发送者映射，请从实际微信账号目录重新初始化。")
                 self.message_cache = (username, load_messages(databases, username, self_username))
+            if "day" in payload:
+                return day_details(self.message_cache[1], payload["day"])
             if self.text_stats_cache is None:
                 self.text_stats_cache = text_statistics(self.message_cache[1])
             result = analysis_data(self.message_cache[1], payload, len(databases))

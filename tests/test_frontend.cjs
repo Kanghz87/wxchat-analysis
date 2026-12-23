@@ -7,6 +7,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const script = fs.readFileSync(path.join(__dirname, "../web/static/app.js"), "utf8");
+const historyScript = fs.readFileSync(path.join(__dirname, "../web/static/history.js"), "utf8");
 const scopes = ["global", "daily", "cumulative", "hourly", "heatmap"];
 const plain = value => JSON.parse(JSON.stringify(value));
 const dates = end => Object.fromEntries(scopes.map(name => [name, {start: "2026-09-01", end}]));
@@ -19,6 +20,8 @@ function setup() {
       textContent: id === "initial-preferences" ? "{}" : "", hidden: false,
       dataset: {}, handlers: {}, value: "", style: {}, checked: false,
       children: [],
+      showModal() { this.open = true; },
+      close() { this.open = false; },
       on(name, handler) { this.handlers[name] = handler; },
       setAttribute(name, value) { this[name] = value; },
       removeAttribute(name) { delete this[name]; },
@@ -34,6 +37,7 @@ function setup() {
       gd.layout = plain(figure); gd.traces = plain(traces);
     }},
   });
+  vm.runInContext(historyScript, context);
   vm.runInContext(script.slice(0, script.lastIndexOf("installEvents();")), context);
   vm.runInContext("renderSummary = () => {}; renderCharts = async () => {}; scheduleSave = () => {};", context);
   const functions = vm.runInContext("({state, extendDateRanges, resolveFollowing, loadAnalysis, selectAllDates, setFollowLatest, applyDateRange, applyQuickRange, renderUpdateSummary, listedContacts, loadContacts, chooseContact, changeIgnoredWord, renderTrend, pollStatus})", context);
@@ -187,6 +191,86 @@ test("高活跃使用独立形状图例，隐藏状态与说明随重绘保留",
   assert.equal(h.state.activityVisible, true);
   assert.equal(h.element("activity-note").hidden, false);
   assert.match(h.element("activity-note").textContent, /32 天/);
+});
+
+test("日历按周一对齐，补齐空白日，保留闰日且不越过最后一条记录", () => {
+  const {calendarCells} = setup().context;
+  const grid = calendarCells(2024, {"2024-02-29": 30}, "2023-12-31", "2024-03-01");
+  assert.equal(grid.cells.length, 61);
+  assert.deepEqual(plain(grid.cells[0]), {day: "2024-01-01", count: 0, row: 2, column: 2});
+  assert.deepEqual(plain(grid.cells[59]), {day: "2024-02-29", count: 30, row: 5, column: 10});
+  assert.equal(grid.cells.at(-1).day, "2024-03-01");
+  const leap = calendarCells(2012, {}, "2012-01-01", "2012-12-31");
+  assert.equal(leap.weeks, 54);
+  assert.equal(leap.cells.at(-1).column, 55);
+});
+
+test("两张折线点击当前点只取当天，切换日期后不沿用旧点或覆盖筛选", async () => {
+  const h = setup();
+  const datesBefore = plain(h.state.dates);
+  h.state.data.charts = {};
+  for (const name of ["daily", "cumulative"]) {
+    const series = {bounds: ["2026-09-01", "2026-09-02T23:59:59.999"],
+      dates: ["2026-09-01", "2026-09-02"], counts: {"我": [1, 2], "对方": [1, 1], "总计": [2, 3]}};
+    h.state.data.charts[name] = series;
+    await h.renderTrend(name, series);
+    const gd = h.element(name + "-chart");
+    h.state.data.charts[name] = {...series, dates: ["2026-09-02"]};
+    await h.renderTrend(name, h.state.data.charts[name]);
+    h.replies.push({metrics: {total: 0}});
+    await gd.handlers.plotly_click({points: [{pointNumber: 0}]});
+    assert.deepEqual(h.requests.at(-1).body, {username: "synthetic_user", day: "2026-09-02"});
+    assert.match(h.element("day-status").textContent, /没有可读取/);
+    assert.equal(h.element("day-content").hidden, true);
+    h.element("day-dialog").close();
+  }
+  assert.deepEqual(plain(h.state.dates), datesBefore);
+  assert.equal(h.requests.length, 2);
+});
+
+test("日历切年保留历史选择，点击里程碑展示当天的数量、字数和小时分布", async () => {
+  const h = setup();
+  let index = 0;
+  h.context.document.createElement = () => {
+    const node = h.element("node" + index++);
+    node.append = (...children) => node.children.push(...children);
+    node.addEventListener = node.on;
+    return node;
+  };
+  h.context.Option = class { constructor(text, value) { this.value = value; } };
+  for (const id of ["calendar-year", "calendar-grid", "milestones"]) {
+    const node = h.element(id);
+    node.append = child => node.children.push(child);
+  }
+  const grid = h.element("calendar-grid");
+  grid.querySelector = () => grid.children.find(child => child.tabIndex === 0);
+  grid.parentElement = {clientWidth: 900};
+  const history = {days: {"2024-12-31": 3, "2025-01-02": 1},
+    milestones: [{target: 1, date: "2024-12-31"}, {target: 1000, date: null}]};
+  h.context.renderHistory(history);
+  const year = h.element("calendar-year");
+  assert.equal(year.value, "2025");
+  assert.match(h.element("calendar-summary").textContent, /1 条消息/);
+  year.value = "2024";
+  h.context.renderHistory(history);
+  assert.equal(year.value, "2024");
+  assert.equal(grid.querySelector().title, "2024-12-31 · 3 条消息");
+  const [first, pending] = h.element("milestones").children;
+  assert.equal(pending.disabled, true);
+  h.context.metric = (id, cards) => { h.element(id).cards = cards; };
+  h.context.table = (id, columns, rows) => { h.element(id).rows = rows; };
+  const hours = Array(24).fill(0);
+  hours[23] = 3;
+  const chars = {chinese_chars: 5, all_chars: 6};
+  h.replies.push({metrics: {total: 3, mine: 2, other: 0}, hours, types: [{"消息类型": "文字"}],
+    characters: {total: chars, me: chars, other: {chinese_chars: 0, all_chars: 0}}});
+  await first.handlers.click();
+  assert.equal(h.requests[0].body.day, "2024-12-31");
+  assert.equal(h.element("day-content").hidden, false);
+  assert.match(h.element("day-note").textContent, /1 条系统/);
+  assert.match(h.element("day-metrics").cards[0][2], /5 个汉字 · 6 个字符/);
+  assert.deepEqual(h.element("day-hours").traces[0].y, hours);
+  assert.equal(h.element("day-types").rows[0]["消息类型"], "文字");
 });
 
 test("累计图使用直线、默认完整显示，缩放和主题不改变累计值", async () => {

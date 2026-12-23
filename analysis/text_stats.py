@@ -40,17 +40,19 @@ def _tokenizer() -> Any:
     return tokenizer
 
 
-def text_statistics(frame: pd.DataFrame) -> dict[str, Any]:
-    """只接收完整联系人 DataFrame，不接受日期或图表参数。"""
+def text_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.loc[
+        message_labels(frame).eq("文字") & frame["sender"].isin(("我", "对方")),
+        ["sender", "content"],
+    ]
+
+
+def character_counts(selected: pd.DataFrame) -> dict[str, dict[str, int]]:
+    """只统计双方文字正文，不加载分词器。"""
     result = {
         scope: {"chinese_chars": 0, "all_chars": 0}
         for scope in ("total", "me", "other")
     }
-    result.update(words=[], warning="")
-    selected = frame.loc[
-        message_labels(frame).eq("文字") & frame["sender"].isin(("我", "对方")),
-        ["sender", "content"],
-    ]
     for sender, content in selected.itertuples(index=False, name=None):
         if not isinstance(content, str) or not content:
             continue
@@ -59,6 +61,14 @@ def text_statistics(frame: pd.DataFrame) -> dict[str, Any]:
         counts["all_chars"] += len(content)
     for field in ("chinese_chars", "all_chars"):
         result["total"][field] = result["me"][field] + result["other"][field]
+    return result
+
+
+def text_statistics(frame: pd.DataFrame) -> dict[str, Any]:
+    """只接收完整联系人 DataFrame，不接受日期或图表参数。"""
+    selected = text_rows(frame)
+    result: dict[str, Any] = character_counts(selected)
+    result.update(words=[], warning="")
     if not result["total"]["all_chars"]:
         return result
 

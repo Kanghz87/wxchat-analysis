@@ -5,9 +5,10 @@ import json
 import pandas as pd
 
 from analysis.basic import (
-    busiest_period, cumulative_counts, daily_counts, filter_dates, longest_text, message_type_counts,
-    reference_counts, summarize, weekday_hour_counts,
+    busiest_period, chat_history, cumulative_counts, daily_counts, filter_dates, hourly_counts,
+    longest_text, message_type_counts, reference_counts, summarize, weekday_hour_counts,
 )
+from analysis.text_stats import character_counts, text_rows
 from core.errors import UserError
 
 
@@ -30,6 +31,20 @@ def bounds(start: date, end: date) -> list[str]:
     return [start.isoformat(), end.isoformat() + "T23:59:59.999"]
 
 
+def day_details(frame: pd.DataFrame, value: str) -> dict:
+    """只返回当天的汇总数据，不传递聊天正文。"""
+    day, _ = interval({"start": value, "end": value}, date.today(), date.today())
+    selected = frame.loc[frame["date"].eq(day)]
+    counts = summarize(selected)
+    return {
+        "date": day.isoformat(),
+        "metrics": {field: counts[field] for field in ("total", "mine", "other")},
+        "characters": character_counts(text_rows(selected)),
+        "hours": hourly_counts(selected)["消息数量"].tolist(),
+        "types": records(message_type_counts(selected)),
+    }
+
+
 def analysis_data(frame: pd.DataFrame, request: dict, shards: int) -> dict:
     first = frame["date"].min() if not frame.empty else date.today()
     last = frame["date"].max() if not frame.empty else date.today()
@@ -41,6 +56,7 @@ def analysis_data(frame: pd.DataFrame, request: dict, shards: int) -> dict:
     result = {
         "available": {"first": first.isoformat(), "last": last.isoformat(), "count": len(frame), "shards": shards},
         "empty": frame.empty, "warnings": frame.attrs.get("warnings", []),
+        "history": chat_history(frame),
         "metrics": metrics, "references": reference_counts(selected),
         "types": records(message_type_counts(selected)), "longest": records(longest_text(selected)),
         "system_count": int(selected["sender"].eq("系统").sum()),

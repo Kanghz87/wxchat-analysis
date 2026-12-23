@@ -195,6 +195,7 @@ async function changeIgnoredWord(word, ignored) {
   finally { state.wordBusy = false; updateDisabled(); }
 }
 function renderSummary(data) {
+  renderHistory(data.history);
   const s = data.metrics;
   metric("metrics", [["总消息", number(s.total)], ["我发送", number(s.mine)],
     ["对方发送", number(s.other)], ["活跃天数", number(s.active_days)], ["文字消息", number(s.text_count)]]);
@@ -295,6 +296,11 @@ async function renderTrend(name, data) {
   await Plotly.react(gd, traces, figure, {responsive: true, scrollZoom: true, displayModeBar: false, displaylogo: false});
   if (!gd.dataset.wired) {
     gd.dataset.wired = "true";
+    gd.on("plotly_click", event => {
+      const index = event.points?.[0]?.pointNumber;
+      const day = state.data?.charts?.[name]?.dates?.[index];
+      if (day) return showDay(day);
+    });
     gd.on("plotly_relayout", event => {
       if (state.rendering || state.loadingAnalysis) return;
       const visible = event["shapes[0].visible"] ?? event.shapes?.[0]?.visible;
@@ -533,6 +539,7 @@ function setFollowLatest(name, enabled) {
 }
 async function loadAnalysis() {
   if (!state.username || state.busy) return;
+  if ($("day-dialog").open) $("day-dialog").close();
   const serial = ++state.analysisSerial;
   state.loadingAnalysis = true;
   $("loading").hidden = false;
@@ -897,6 +904,8 @@ async function startTask(action) {
   } catch (error) { state.busy = false; updateDisabled(); say(error.message, true); }
 }
 function installEvents() {
+  $("calendar-year").addEventListener("change", () => renderCalendar(state.data.history.days));
+  $("calendar-grid").addEventListener("keydown", moveCalendarFocus);
   $("contacts-with-messages").checked = state.contactList.only_with_messages;
   $("contact-sort").value = state.contactList.sort;
   for (const id of ["contacts-with-messages", "contact-sort"]) {

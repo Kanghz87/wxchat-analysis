@@ -79,6 +79,20 @@ def daily_counts(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     return counts.reset_index()
 
 
+def chat_history(frame: pd.DataFrame) -> dict[str, Any]:
+    """按自然日汇总全部记录，里程碑与累计图的总计口径一致。"""
+    daily = frame.groupby("date", sort=True).size()
+    daily = daily.loc[daily.index <= date.today()] if not daily.empty else daily
+    cumulative = daily.cumsum()
+    milestones = []
+    for target in (1, 1_000, 10_000, 50_000):
+        index = cumulative.searchsorted(target)
+        reached = daily.index[index].isoformat() if index < len(daily) else None
+        milestones.append({"target": target, "date": reached})
+    return {"days": {day.isoformat(): int(count) for day, count in daily.items()},
+            "milestones": milestones}
+
+
 def cumulative_counts(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     """从全部可读取记录开始累加；起止日期仅决定返回的显示区间。"""
     first = min(start, frame["date"].min()) if not frame.empty else start
