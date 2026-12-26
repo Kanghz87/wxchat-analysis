@@ -1,6 +1,7 @@
 """更新流程回归：使用临时 SQLite；替代加密/进程边界，不访问真实微信。"""
 from contextlib import closing
 from datetime import datetime
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -14,8 +15,8 @@ from core.messages import conversation_table, load_messages
 from core.paths import discover_data_path, message_databases
 from core.refresh import refresh_workspace
 from core.workspace import (
-    create_copy, file_hash, load_keys, promote_pending, raw_databases,
-    read_manifest, save_keys, save_manifest, validate_workspace,
+    create_copy, file_hash, file_signature, load_keys, promote_pending, raw_databases,
+    read_manifest, save_keys, save_manifest, validate_workspace, validation_is_current,
 )
 
 
@@ -23,7 +24,7 @@ class RefreshTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="wechat_refresh_test_")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.workspace = self.root / "workspace"
         self.source = self.root / "中文 账号" / "synthetic_self_abcd" / "db_storage"
         self.enterContext(patch("core.workspace.WORKSPACE_ROOT", self.workspace))
@@ -99,6 +100,23 @@ class RefreshTests(unittest.TestCase):
             validate_workspace(self.active, progress=messages.append)
         self.assertTrue(any("快速校验" in message for message in messages))
 
+    def test_signature_matches_existing_cache_and_detects_metadata_changes(self) -> None:
+        extra = self.active / "raw" / "message" / "validation.json"
+        extra.write_text("{}", encoding="utf-8")
+        cache = self.active / "metadata" / "validation.json"
+        cache.write_text("{}", encoding="utf-8")
+        expected = tuple(
+            (path.relative_to(self.active).as_posix(), path.stat().st_size, path.stat().st_mtime_ns)
+            for path in sorted(self.active.rglob("*")) if path.is_file() and path != cache
+        )
+        self.assertEqual(file_signature(self.active), expected)
+        with patch("core.key_extract.verify_key", return_value=True):
+            validate_workspace(self.active)
+        self.assertTrue(validation_is_current(self.active))
+        info = extra.stat()
+        os.utime(extra, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+        self.assertFalse(validation_is_current(self.active))
+
     def test_validation_cache_invalidates_after_file_change(self) -> None:
         with patch("core.key_extract.verify_key", return_value=True):
             validate_workspace(self.active)
@@ -114,6 +132,9 @@ class RefreshTests(unittest.TestCase):
         with patch("core.workspace.file_hash", side_effect=AssertionError("应强制全量校验")):
             with self.assertRaises(AssertionError):
                 validate_workspace(self.active, force=True)
+            # 强制校验失败后，即使文件签名没变，重启也应重新检查。
+            with self.assertRaises(AssertionError):
+                validate_workspace(self.active)
 
     def test_refresh_reuses_keys_and_reloads_new_messages(self) -> None:
         self.append_message()

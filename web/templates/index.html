@@ -8,6 +8,9 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script id="initial-preferences" type="application/json">{{ preferences | tojson }}</script>
   <script defer src="/assets/plotly.min.js"></script>
+  <script defer src="{{ url_for('static', filename='dates.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='charts.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='contacts.js') }}"></script>
   <script defer src="{{ url_for('static', filename='history.js') }}"></script>
   <script defer src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
@@ -73,7 +76,13 @@
           <button id="decrypt" class="primary" data-operation disabled>解密数据库</button>
         </div>
         <p id="inspection" class="muted"></p>
-        <div id="pending-status" class="small"></div>
+        <div id="pending-status" class="small" hidden>
+          <p id="pending-info"></p>
+          <details id="pending-details">
+            <summary>已复制文件与密钥状态</summary>
+            <ul id="pending-list"></ul>
+          </details>
+        </div>
       </section>
     </div>
   </details>

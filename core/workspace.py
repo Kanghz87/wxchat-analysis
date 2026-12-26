@@ -3,6 +3,7 @@ from collections.abc import Callable
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -32,13 +33,24 @@ def copy_and_hash(source: Path, destination: Path) -> tuple[int, str]:
 def file_signature(folder: Path) -> tuple[tuple[str, int, int], ...]:
     """工作区文件签名；不包含快速校验缓存自身，避免写入后签名变化。"""
     cache = folder / "metadata" / "validation.json"
-    signature = []
-    for path in sorted(folder.rglob("*")):
-        if not path.is_file() or path == cache:
-            continue
-        stat = path.stat()
-        signature.append((path.relative_to(folder).as_posix(), stat.st_size, stat.st_mtime_ns))
-    return tuple(signature)
+    entries: list[tuple[Path, int, int]] = []
+
+    def scan(directory: Path) -> None:
+        # Windows 的目录枚举已带有文件大小和修改时间，直接复用本轮的 DirEntry。
+        with os.scandir(directory) as children:
+            for entry in children:
+                if entry.is_symlink() or entry.is_junction():
+                    raise UserError("工作区路径不能是符号链接或目录联接。")
+                path = Path(entry.path)
+                if entry.is_dir():
+                    scan(path)
+                elif path != cache and entry.is_file():
+                    info = entry.stat()
+                    entries.append((path.relative_to(folder), info.st_size, info.st_mtime_ns))
+
+    scan(folder)
+    # 沿用 Path 的排序，保证旧 validation.json 仍可用于快速校验。
+    return tuple((path.as_posix(), size, modified) for path, size, modified in sorted(entries))
 
 
 def owned(path: Path) -> Path:
@@ -160,6 +172,9 @@ def validate_workspace(folder: Path, progress: Progress = lambda _: None, force:
     from core.decrypt import check_integrity
     from core.key_extract import verify_key
 
+    if force:
+        # 校验失败或中途退出时，不能在下次启动继续信任旧签名。
+        owned(folder / "metadata" / "validation.json").unlink(missing_ok=True)
     manifest = read_manifest(folder)
     if manifest.get("stage") != "ready":
         raise UserError("工作区尚未完成解密。")

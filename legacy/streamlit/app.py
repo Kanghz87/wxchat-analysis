@@ -1,4 +1,5 @@
 """备用 Streamlit 界面；通过项目根目录的 app.py 启动。"""
+from datetime import date
 from pathlib import Path
 
 import streamlit as st
@@ -177,15 +178,16 @@ def analyze(active: Path) -> None:
         st.error("无法从工作区来源与数据库映射确认本账号，不能可靠区分双方。请从实际微信账号目录重新初始化。")
         return
     cache = st.session_state.get("message_cache")
+    today = date.today()
     if (
-        cache is None or cache[0] != username
+        cache is None or cache[0] != username or len(cache) < 3 or cache[2] != today
         or cache[1].attrs.get("self_username") != self_username
         or cache[1].attrs.get("sender_resolution_version") != SENDER_RESOLUTION_VERSION
         or cache[1].attrs.get("message_parse_version") != MESSAGE_PARSE_VERSION
     ):
         with st.spinner("正在加载该联系人的所有分片……"):
-            frame = load_messages(databases, username, self_username)
-        st.session_state["message_cache"] = (username, frame)
+            frame = load_messages(databases, username, self_username, as_of=today)
+        st.session_state["message_cache"] = (username, frame, today)
     else:
         frame = cache[1]
     for warning in frame.attrs.get("warnings", []):

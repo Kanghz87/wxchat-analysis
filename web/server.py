@@ -93,7 +93,7 @@ def create_app(service: Service | None = None, initialize: bool = True) -> Flask
 
     @app.get("/api/contacts")
     def contacts():
-        return jsonify(contacts=service.contacts())
+        return jsonify(contacts=service.contacts(request.args.get("account")))
 
     @app.post("/api/analysis")
     def analysis():
@@ -105,7 +105,9 @@ def create_app(service: Service | None = None, initialize: bool = True) -> Flask
 
     @app.put("/api/preferences")
     def save_preferences():
-        return jsonify(service.preferences.save(body(), service.active_info.get("account", "")))
+        payload = body()
+        account = service.checked_account(payload.get("account"))
+        return jsonify(service.preferences.save(payload, account))
 
     @app.put("/api/words/ignored")
     def ignore_word():

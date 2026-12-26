@@ -4,7 +4,8 @@ import hashlib
 import os
 from datetime import date
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
+from uuid import uuid4
 
 from analysis.text_stats import text_statistics, visible_text_statistics
 from core.contacts import load_contacts
@@ -27,15 +28,24 @@ class Service:
     def __init__(self, root: Path = WORKSPACE_ROOT):
         self.root = root
         self.lock = RLock()
+        self.text_lock = Lock()
         self.tasks = Tasks()
         self.preferences = Preferences(root / "preferences.json")
-        self.active_info = {"valid": False, "error": "", "account": ""}
         self.pending_info = None
-        self.contacts_cache = None
-        self.message_cache = None
-        self.text_stats_cache = None
-        self.active_signature = None
+        self._invalidate("")
         self.version = detect_version() or ""
+
+    def _invalidate(self, message: str) -> None:
+        self.active_info = {"valid": False, "error": message, "account": ""}
+        self.active_signature = None
+        self._reset_analysis("")
+
+    def _reset_analysis(self, version: str) -> None:
+        self.data_version = version
+        self.analysis_day = date.today()
+        self.message_paths: tuple[Path, ...] = ()
+        self.self_username = None
+        self.contacts_cache = self.message_cache = self.text_stats_cache = None
 
     def startup(self) -> None:
         self.tasks.submit("validate", self._startup)
@@ -48,7 +58,7 @@ class Service:
                 try:
                     self._activate(verify=True, progress=progress)
                 except Exception as error:
-                    self.active_info["error"] = error_message("验证已有工作区", error)
+                    self._invalidate(error_message("验证已有工作区", error))
                     raise
             self._pending()
             progress("本地数据库检查完成。")
@@ -56,30 +66,39 @@ class Service:
     def _signature(self) -> tuple[tuple[str, int, int], ...]:
         return file_signature(self.root / "active")
 
-    def _activate(self, verify: bool, progress: Callable[[str], None] | None = None) -> None:
+    def _activate(self, verify: bool, progress: Callable[[str], None] | None = None, *, force: bool = False) -> None:
         active = self.root / "active"
         if verify:
-            validate_workspace(active, progress or (lambda _: None))
+            validate_workspace(active, progress or (lambda _: None), force=force)
         manifest = read_manifest(active)
         normalized = os.path.normcase(str(Path(manifest["source"]).resolve()))
+        signature = self._signature()
+        if not verify or signature != self.active_signature:
+            self._reset_analysis(uuid4().hex)
+        self.active_signature = signature
         self.active_info = {
             "valid": True, "error": "", "source": manifest["source"], "path": str(active),
             "copied_at": manifest["created_at"], "version": manifest["version"],
             "databases": list(manifest["decrypted"]), "reference_test": manifest.get("reference_test", False),
             "account": hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24],
+            "data_version": self.data_version,
         }
-        self.active_signature = self._signature()
         if not verify:
             # refresh/decrypt 已逐库通过完整性检查，记录签名供下次快速校验。
             record_validation(active)
-        self.contacts_cache = self.message_cache = None
-        self.text_stats_cache = None
 
     def _pending(self) -> None:
+        # 轮询期间保留上一次完整结果，读取失败时清除过期状态。
+        try:
+            self.pending_info = self._read_pending()
+        except Exception:
+            self.pending_info = None
+            raise
+
+    def _read_pending(self) -> dict | None:
         pending = self.root / "pending"
-        self.pending_info = None
         if not (pending / "metadata" / "manifest.json").is_file():
-            return
+            return None
         manifest = read_manifest(pending)
         verified = {}
         if manifest["stage"] in ("copied", "ready"):
@@ -88,7 +107,7 @@ class Service:
             except UserError:
                 keys = {}
             verified = {name: verify_key(keys.get(name, b""), raw) for name, raw in raw_databases(pending).items()}
-        self.pending_info = {
+        return {
             "stage": manifest["stage"], "source": manifest["source"], "path": str(pending),
             "files": list(manifest["files"]), "keys": verified,
         }
@@ -101,54 +120,94 @@ class Service:
         if self.tasks.busy:
             raise BusyError("正在处理本地数据库，请等待完成。")
         if not self.active_info["valid"]:
-            raise UserError("请先完成分析副本的创建、密钥提取和解密。")
-        if self._signature() != self.active_signature:
-            self.active_info["valid"] = False
-            try:
+            raise UserError(self.active_info["error"] or "请先完成分析副本的创建、密钥提取和解密。")
+        try:
+            if self._signature() != self.active_signature:
                 self._activate(verify=True)
-            except Exception as error:
-                self.active_info["error"] = error_message("验证工作区变化", error)
-                raise UserError(self.active_info["error"]) from None
+        except Exception as error:
+            self._invalidate(error_message("验证工作区变化", error))
+            raise UserError(self.active_info["error"]) from None
 
-    def contacts(self) -> list[dict]:
+    def checked_account(self, expected: str | None) -> str:
+        account = self.active_info["account"]
+        if expected is not None and expected != account:
+            raise BusyError("当前账号已切换，请等待页面刷新。")
+        return account
+
+    def contacts(self, account: str | None = None) -> list[dict]:
         if self.tasks.busy:
             raise BusyError("正在处理本地数据库，请等待完成。")
         with self.lock:
             self._ready()
+            self.checked_account(account)
+            if self.analysis_day != date.today():
+                # 跨天后原先排除的记录可能已可读取，旧日历和分词结果也要失效。
+                self._reset_analysis(uuid4().hex)
+                self.active_info = {**self.active_info, "data_version": self.data_version}
             if self.contacts_cache is None:
                 plain = self.root / "active" / "decrypted"
                 contacts = load_contacts(plain / "contact.db")
-                latest = contact_activity(message_databases(plain), contacts["username"].tolist())
+                self.message_paths = tuple(message_databases(plain))
+                latest = contact_activity(self.message_paths, contacts["username"].tolist(), as_of=self.analysis_day)
                 contacts["has_messages"] = contacts["username"].map(lambda username: latest[username] is not None)
                 contacts["last_message_time"] = contacts["username"].map(lambda username: latest[username].isoformat() if latest[username] else "")
-                self.contacts_cache = contacts
-            return records(self.contacts_cache[["username", "label", "display_name", "nick_name", "wechat_id", "has_messages", "last_message_time"]])
+                columns = ["username", "label", "display_name", "nick_name", "wechat_id", "has_messages", "last_message_time"]
+                self.contacts_cache = records(contacts[columns])
+            return self.contacts_cache
+
+    def _text_result(self, messages: tuple, version: str) -> dict:
+        # 分词只读已加载的消息，期间允许切换联系人、查看当天、筛选和校验。
+        with self.text_lock:
+            with self.lock:
+                if version != self.data_version:
+                    raise BusyError("分析副本已变化，请重新加载。")
+                stats = self.text_stats_cache if messages is self.message_cache else None
+            if stats is None:
+                stats = text_statistics(messages[1])
+                with self.lock:
+                    if version != self.data_version:
+                        raise BusyError("分析副本已变化，请重新加载。")
+                    if messages is self.message_cache:
+                        self.text_stats_cache = stats
+            ignored = self.preferences.read()["ignored_words"]
+            return {"text_stats": visible_text_statistics(stats, ignored), "ignored_words": ignored}
 
     def analyze(self, payload: dict) -> dict:
         if self.tasks.busy:
             raise BusyError("正在处理本地数据库，请等待完成。")
+        part = payload.get("part", "full")
+        if part not in ("full", "overview", "chart", "text", "longest"):
+            raise UserError("分析请求无效。")
         with self.lock:
-            available = self.contacts()
+            available = self.contacts(payload.get("account"))
+            version = self.data_version
+            if payload.get("data_version", version) != version:
+                raise BusyError("分析副本已变化，请重新加载。")
             username = payload.get("username")
-            if username not in {item["username"] for item in available}:
+            if not any(item["username"] == username for item in available):
                 raise UserError("所选联系人不在当前通讯录中，请重新选择。")
-            active = self.root / "active"
-            databases = message_databases(active / "decrypted")
             if self.message_cache is None or self.message_cache[0] != username:
+                if self.self_username is None:
+                    self.self_username = resolve_self_username(self.message_paths, self.active_info["source"])
+                    if self.self_username is None:
+                        raise UserError("无法确认本账号发送者映射，请从实际微信账号目录重新初始化。")
+                frame = load_messages(self.message_paths, username, self.self_username, as_of=self.analysis_day)
+                self.message_cache = (username, frame, len(self.message_paths))
                 self.text_stats_cache = None
-                self_username = resolve_self_username(databases, self.active_info["source"])
-                if self_username is None:
-                    raise UserError("无法确认本账号发送者映射，请从实际微信账号目录重新初始化。")
-                self.message_cache = (username, load_messages(databases, username, self_username))
+            messages = self.message_cache
+            _, frame, shards = messages
             if "day" in payload:
-                return day_details(self.message_cache[1], payload["day"])
-            if self.text_stats_cache is None:
-                self.text_stats_cache = text_statistics(self.message_cache[1])
-            result = analysis_data(self.message_cache[1], payload, len(databases))
-            ignored = self.preferences.read()["ignored_words"]
-            result["text_stats"] = visible_text_statistics(self.text_stats_cache, ignored)
-            result["ignored_words"] = ignored
-            return result
+                return day_details(frame, payload["day"])
+            if part in ("chart", "longest"):
+                return analysis_data(frame, payload, shards)
+            if part == "overview":
+                include_history = payload.get("history_version") != version
+                result = analysis_data(frame, payload, shards, include_history=include_history)
+                result["data_version"] = version
+                return result
+            result = analysis_data(frame, payload, shards) if part == "full" else {}
+        result.update(self._text_result(messages, version))
+        return result
 
     def submit(self, payload: dict) -> dict:
         if self.tasks.busy:
@@ -181,10 +240,13 @@ class Service:
                         if unresolved:
                             raise UserError("以下数据库未找到有效 key：" + "、".join(unresolved))
                     elif action == "verify":
-                        if not self.active_info["valid"]:
+                        if not self.active_info["valid"] and not self.active_info["error"]:
                             raise UserError("当前没有可校验的分析副本。")
-                        validate_workspace(self.root / "active", progress, force=True)
-                        self._activate(verify=False)
+                        try:
+                            self._activate(verify=True, progress=progress, force=True)
+                        except Exception:
+                            self._invalidate("当前副本校验失败，请重试完整校验或重新初始化。")
+                            raise
                         progress("完整校验通过。")
                     elif action == "decrypt":
                         decrypt_workspace(pending, progress)

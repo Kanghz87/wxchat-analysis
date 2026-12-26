@@ -157,6 +157,38 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(latest["synthetic_empty"])
         self.assertIsNone(latest["synthetic_missing"])
 
+    def test_contact_activity_skips_invalid_latest_timestamps(self) -> None:
+        paths = self.make_messages()
+        table = conversation_table("synthetic_user")
+        with closing(sqlite3.connect(paths[1])) as connection:
+            connection.executemany(f'INSERT INTO "{table}" (create_time) VALUES (?)', [("broken",), (10**16,), (10**10,)])
+            connection.commit()
+        frame = load_messages(paths, "synthetic_user", "synthetic_self")
+        self.assertEqual(len(frame), 4)
+        self.assertEqual(contact_activity(paths, ["synthetic_user"])["synthetic_user"], frame["timestamp"].max())
+
+    def test_future_dates_do_not_hide_valid_rows_in_the_same_shard(self) -> None:
+        paths = self.make_messages()
+        table = conversation_table("synthetic_user")
+        with closing(sqlite3.connect(paths[0])) as connection:
+            connection.execute(f'INSERT INTO "{table}" VALUES (3, 1, 8, ?, ?, NULL)',
+                               (int(datetime(2026, 9, 3).timestamp()), "未来日期"))
+            connection.commit()
+        today = date(2026, 9, 1)
+        latest = contact_activity(paths, ["synthetic_user"], as_of=today)
+        self.assertEqual(latest["synthetic_user"], datetime(2026, 9, 1, 22, 0, 1))
+        self.assertIsNone(contact_activity(paths[1:], ["synthetic_user"], as_of=today)["synthetic_user"])
+        frame = load_messages(paths, "synthetic_user", "synthetic_self", as_of=today)
+        self.assertEqual(frame["sender"].tolist(), ["我", "对方"])
+        self.assertTrue(any("3 条消息" in warning and "暂时排除" in warning for warning in frame.attrs["warnings"]))
+
+    def test_sender_resolution_rejects_conflicting_shards(self) -> None:
+        paths = self.make_messages()
+        with closing(sqlite3.connect(paths[1])) as connection:
+            connection.execute("INSERT INTO Name2Id (user_name) VALUES ('synthetic_self_abcd')")
+            connection.commit()
+        self.assertIsNone(resolve_self_username(paths, self.root / "synthetic_self_abcd" / "db_storage"))
+
     def test_history_before_2025_in_additional_shard(self) -> None:
         self.make_messages()
         table = conversation_table("synthetic_user")
@@ -181,6 +213,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(stats["busiest_hour"], 22)
         filtered = filter_dates(frame, date(2026, 9, 2), date(2026, 9, 2))
         self.assertEqual(summarize(filtered)["total"], 2)
+        unsorted = frame.iloc[[2, 0, 3, 1]]
+        self.assertEqual(filter_dates(unsorted, date(2026, 9, 2), date(2026, 9, 2)).index.tolist(), [2, 3])
         self.assertEqual(daily_counts(filtered, date(2026, 9, 2), date(2026, 9, 2))["总计"].sum(), 2)
         self.assertEqual(hourly_counts(filtered)["消息数量"].sum(), 2)
         self.assertEqual(weekday_hour_counts(filtered).to_numpy().sum(), 2)

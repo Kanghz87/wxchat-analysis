@@ -5,19 +5,23 @@ import json
 import pandas as pd
 
 from analysis.basic import (
-    busiest_period, chat_history, cumulative_counts, daily_counts, filter_dates, hourly_counts,
-    longest_text, message_type_counts, reference_counts, summarize, weekday_hour_counts,
+    busiest_period, chat_history, daily_by_sender, daily_range, filter_dates, hourly_counts,
+    longest_text, longest_text_count, message_type_counts, reference_counts, summarize, weekday_hour_counts,
 )
 from analysis.text_stats import character_counts, text_rows
 from core.errors import UserError
 
+CHARTS = ("daily", "cumulative", "hourly", "heatmap")
 
-def interval(value: dict | None, first: date, last: date) -> tuple[date, date]:
+
+def interval(value: dict | None, first: date, last: date, follow_to: date | None = None) -> tuple[date, date]:
     try:
         start = date.fromisoformat(value["start"]) if value else first
         end = date.fromisoformat(value["end"]) if value else min(last, date.today())
         if start > end or start < date(1970, 1, 1) or end > date.today():
             raise ValueError()
+        if follow_to is not None:
+            return min(start, follow_to), follow_to
         return start, end
     except (KeyError, TypeError, ValueError):
         raise UserError("日期无效：请填写完整起止日期，起始日期不能晚于结束日期，不能选择未来日期。") from None
@@ -34,7 +38,7 @@ def bounds(start: date, end: date) -> list[str]:
 def day_details(frame: pd.DataFrame, value: str) -> dict:
     """只返回当天的汇总数据，不传递聊天正文。"""
     day, _ = interval({"start": value, "end": value}, date.today(), date.today())
-    selected = frame.loc[frame["date"].eq(day)]
+    selected = filter_dates(frame, day, day)
     counts = summarize(selected)
     return {
         "date": day.isoformat(),
@@ -45,29 +49,63 @@ def day_details(frame: pd.DataFrame, value: str) -> dict:
     }
 
 
-def analysis_data(frame: pd.DataFrame, request: dict, shards: int) -> dict:
-    first = frame["date"].min() if not frame.empty else date.today()
-    last = frame["date"].max() if not frame.empty else date.today()
-    global_start, global_end = interval(request.get("global"), first, last)
-    selected = filter_dates(frame, global_start, global_end)
-    metrics = summarize(selected)
+def _summary(selected: pd.DataFrame, daily: pd.Series) -> dict:
+    metrics = summarize(selected, daily=daily)
     if metrics["busiest_day"] is not None:
         metrics["busiest_day"] = metrics["busiest_day"].isoformat()
-    result = {
-        "available": {"first": first.isoformat(), "last": last.isoformat(), "count": len(frame), "shards": shards},
-        "empty": frame.empty, "warnings": frame.attrs.get("warnings", []),
-        "history": chat_history(frame),
+    return {
         "metrics": metrics, "references": reference_counts(selected),
-        "types": records(message_type_counts(selected)), "longest": records(longest_text(selected)),
+        "types": records(message_type_counts(selected)),
         "system_count": int(selected["sender"].eq("系统").sum()),
-        "unknown_count": int(selected["sender"].eq("未识别").sum()), "charts": {},
+        "unknown_count": int(selected["sender"].eq("未识别").sum()),
     }
+
+
+def analysis_data(frame: pd.DataFrame, request: dict, shards: int, *, include_history: bool = True) -> dict:
+    part = request.get("part", "full")
     choices = request.get("charts", {})
-    if not isinstance(choices, dict):
+    following = request.get("follow_latest", {})
+    if not isinstance(choices, dict) or not isinstance(following, dict) or any(
+        key not in ("global", *CHARTS) or not isinstance(value, bool) for key, value in following.items()
+    ):
         raise UserError("图表日期参数无效。")
-    for name in ("daily", "cumulative", "hourly", "heatmap"):
-        start, end = interval(choices.get(name), global_start, global_end)
-        chart_frame = filter_dates(frame, start, end)
+    first = frame["date"].min() if not frame.empty else date.today()
+    last = frame["date"].max() if not frame.empty else date.today()
+    latest = min(last, date.today())
+    result = {"charts": {}}
+    by_day = None
+    if part == "chart":
+        name = request.get("chart")
+        if name not in CHARTS:
+            raise UserError("图表名称无效。")
+        names = (name,)
+        global_start, global_end = first, latest
+        selected = None
+    else:
+        names = CHARTS
+        global_start, global_end = interval(request.get("global"), first, last, latest if following.get("global") else None)
+        selected = frame if global_start <= first and global_end >= last else filter_dates(frame, global_start, global_end)
+        if part == "longest":
+            return {"longest": records(longest_text(selected))}
+        by_day = daily_by_sender(frame)
+        totals = by_day["总计"]
+        result.update(_summary(selected, totals.loc[global_start:global_end]))
+        result["available"] = {"first": first.isoformat(), "last": last.isoformat(), "count": len(frame), "shards": shards}
+        result["empty"] = frame.empty
+        result["warnings"] = frame.attrs.get("warnings", [])
+        if include_history:
+            result["history"] = chat_history(frame, daily=totals)
+        if part == "overview":
+            result["longest_count"] = longest_text_count(selected)
+        else:
+            result["longest"] = records(longest_text(selected))
+    trend = None
+    for name in names:
+        start, end = interval(choices.get(name), global_start, global_end, latest if following.get(name) else None)
+        if selected is not None and (start, end) == (global_start, global_end):
+            chart_frame = selected
+        else:
+            chart_frame = filter_dates(frame, start, end)
         # 选择没有数据的历史日期允许空图，右端始终不超过最新记录及今天。
         if end > last:
             end = last
@@ -75,10 +113,16 @@ def analysis_data(frame: pd.DataFrame, request: dict, shards: int) -> dict:
         if name == "heatmap":
             chart["counts"] = weekday_hour_counts(chart_frame).to_numpy().tolist()
         elif start <= end:
-            daily = cumulative_counts(frame, start, end) if name == "cumulative" else daily_counts(chart_frame, start, end)
+            if name == "hourly" and trend is not None and chart["bounds"] == result["charts"]["daily"]["bounds"]:
+                daily = trend
+            else:
+                if by_day is None:  # 单图请求仅累计图需要全历史。
+                    by_day = daily_by_sender(frame if name == "cumulative" else chart_frame)
+                daily = daily_range(by_day, start, end, cumulative=name == "cumulative")
             chart["dates"] = daily["日期"].astype(str).tolist()
             chart["counts"] = {sender: daily[sender].tolist() for sender in ("我", "对方", "总计")}
             if name == "daily":
+                trend = daily
                 period = busiest_period(daily)
                 if period:
                     period = {**period, "start": period["start"].isoformat(), "end": period["end"].isoformat()}

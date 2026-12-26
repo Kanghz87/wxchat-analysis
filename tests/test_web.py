@@ -1,5 +1,6 @@
 """HTML 接口与偏好的最小回归，仅使用合成数据库。"""
 from datetime import date
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 from pathlib import Path
@@ -13,14 +14,15 @@ from unittest.mock import patch
 import pandas as pd
 
 from tests import test_core as fixtures
-from analysis.basic import chat_history
+from analysis.basic import chat_history, longest_text
 from analysis.text_stats import text_statistics
 from core.errors import UserError
-from core.messages import conversation_table
+from core.messages import conversation_table, resolve_self_username
 from web.preferences import Preferences
 from web.server import create_app
 from web.service import Service
-from core.workspace import file_hash, raw_databases, read_manifest, save_manifest
+from web.tasks import BusyError
+from core.workspace import file_hash, raw_databases, read_manifest, save_manifest, write_json
 from core.decrypt import check_integrity
 
 
@@ -75,6 +77,83 @@ class WebTests(unittest.TestCase):
         self.assertNotIn("keys", self.client.get("/api/status").get_json()["active"])
         self.assertEqual(self.client.get("/").status_code, 200)
 
+    def test_empty_contact_query_returns_empty_list(self):
+        with closing(sqlite3.connect(self.root / "active/decrypted/contact.db")) as connection:
+            connection.execute("UPDATE contact SET local_type = 3")
+            connection.commit()
+        self.service._activate(verify=False)
+        self.assertEqual(self.client.get("/api/contacts").get_json(), {"contacts": []})
+
+    def test_old_page_cannot_load_or_save_for_a_new_account(self):
+        old = self.service.active_info["account"]
+        query = {"account": old, "username": "synthetic_user", "part": "overview"}
+        self.assertEqual(self.client.post("/api/analysis", json=query).status_code, 200)
+        # 用另一来源模拟切换账号，两个账号恰好都有同一位好友。
+        active = self.root / "active"
+        manifest = read_manifest(active)
+        manifest["source"] = str(self.root.parent / "second" / "synthetic_self_abcd" / "db_storage")
+        save_manifest(active, manifest)
+        self.service._activate(verify=False)
+        current = self.service.active_info["account"]
+        self.assertNotEqual(old, current)
+        self.assertEqual(self.client.get("/api/contacts", query_string={"account": old}).status_code, 409)
+        self.assertEqual(self.client.post("/api/analysis", json=query).status_code, 409)
+        settings = {"account": old, "username": "synthetic_user",
+                    "remember": dict.fromkeys(("contact", "theme", "dates", "viewports"), True)}
+        self.assertEqual(self.client.put("/api/preferences", json=settings).status_code, 409)
+        self.assertEqual(self.service.preferences.read()["accounts"], {})
+        self.assertEqual(self.client.post("/api/analysis", json={**query, "account": current}).status_code, 200)
+
+    def test_daily_rollover_reloads_future_messages_across_all_statistics(self):
+        query = {"username": "synthetic_user"}
+        with patch("web.service.date", wraps=date) as clock:
+            clock.today.return_value = date(2026, 9, 1)
+            self.assertEqual(self.service.contacts()[0]["last_message_time"], "2026-09-01T22:00:01")
+            first = self.service.analyze(query)
+            version = self.service.status()["active"]["data_version"]
+            self.assertEqual(first["available"]["last"], "2026-09-01")
+            self.assertEqual(first["available"]["count"], 2)
+            self.assertEqual(first["metrics"]["total"], 2)
+            self.assertEqual(first["history"]["days"], {"2026-09-01": 2})
+            self.assertEqual(first["charts"]["cumulative"]["counts"]["总计"], [2])
+            self.assertEqual(first["text_stats"]["total"]["all_chars"], 3)
+            self.assertEqual(first["longest"][0]["字符数"], 3)
+            self.assertTrue(any("暂时排除" in warning for warning in first["warnings"]))
+
+            clock.today.return_value = date(2026, 9, 2)
+            self.assertEqual(self.service.contacts()[0]["last_message_time"], "2026-09-02T01:00:00")
+            with self.assertRaises(BusyError):
+                self.service.analyze({**query, "part": "text", "data_version": version})
+            updated = self.service.analyze({**query, "part": "overview", "history_version": version})
+            self.assertNotEqual(updated["data_version"], version)
+            self.assertEqual(updated["available"]["count"], 4)
+            self.assertEqual(updated["history"]["days"]["2026-09-02"], 2)
+            self.assertEqual(updated["warnings"], [])
+            self.assertEqual(self.service.analyze({**query, "part": "text"})["text_stats"]["total"]["all_chars"], 805)
+
+    def test_contact_switch_reuses_only_the_current_workspace_identity(self):
+        plain = self.root / "active" / "decrypted"
+        with closing(sqlite3.connect(plain / "contact.db")) as connection:
+            connection.execute("INSERT INTO contact VALUES ('synthetic_other', '另一好友', '', 1)")
+            connection.commit()
+        table = conversation_table("synthetic_other")
+        with closing(sqlite3.connect(plain / "message_1.db")) as connection:
+            connection.execute("INSERT INTO Name2Id (rowid, user_name) VALUES (3, 'synthetic_other')")
+            connection.execute(f'CREATE TABLE "{table}" (local_type INTEGER, real_sender_id INTEGER, create_time INTEGER)')
+            connection.execute(f'INSERT INTO "{table}" VALUES (3, 3, 1700000000)')
+            connection.commit()
+        self.service._activate(verify=False)
+        with patch("web.service.resolve_self_username", wraps=resolve_self_username) as resolve:
+            query = {"username": "synthetic_user", "part": "overview"}
+            first = self.service.analyze(query)
+            other = self.service.analyze({**query, "username": "synthetic_other"})
+            self.assertEqual((other["metrics"]["mine"], other["metrics"]["other"]), (0, 1))
+            self.assertEqual(self.service.analyze(query)["metrics"], first["metrics"])
+            self.assertEqual(resolve.call_count, 1)
+            self.service._activate(verify=False)
+            self.service.analyze(query)
+            self.assertEqual(resolve.call_count, 2)
+
     def test_history_uses_calendar_order_and_exact_milestone_dates(self):
         dates = ([date(2024, 2, 29)] * 9_000 + [date(2023, 12, 31)] * 999
                  + [date(2024, 1, 1)] + [date(2025, 1, 1)] * 40_000)
@@ -106,6 +185,101 @@ class WebTests(unittest.TestCase):
         self.assertEqual(filtered["history"]["milestones"][0], {"target": 1, "date": "2026-09-01"})
         self.assertIsNone(filtered["history"]["milestones"][1]["date"])
         self.assertEqual(filtered["text_stats"]["total"]["all_chars"], 805)
+
+    def test_overview_skips_text_work_and_longest_respects_global_dates(self):
+        query = {"username": "synthetic_user", "global": {"start": "2026-09-01", "end": "2026-09-01"}}
+        with patch("web.service.text_statistics", wraps=text_statistics) as calculate, \
+                patch("web.data.longest_text", wraps=longest_text) as rank:
+            overview = self.service.analyze({**query, "part": "overview"})
+            calculate.assert_not_called()
+            rank.assert_not_called()
+            self.assertNotIn("longest", overview)
+            self.assertNotIn("text_stats", overview)
+            self.assertEqual(overview["longest_count"], 1)
+            self.assertEqual(overview["metrics"]["total"], 2)
+            self.assertNotIn("你好", str(overview))
+            query["data_version"] = overview["data_version"]
+            longest = self.service.analyze({**query, "part": "longest"})
+            self.assertEqual(list(longest), ["longest"])
+            self.assertEqual([row["字符数"] for row in longest["longest"]], [3])
+            calculate.assert_not_called()
+            with patch("web.service.analysis_data", side_effect=AssertionError("不应重算图表")):
+                text = self.service.analyze({**query, "part": "text"})
+            self.assertEqual(text["text_stats"]["total"]["all_chars"], 805)
+            full = self.service.analyze(query)
+            self.assertEqual(full["longest"], longest["longest"])
+            self.assertEqual(full["text_stats"], text["text_stats"])
+            self.assertEqual(full["charts"], overview["charts"])
+            calculate.assert_called_once()
+
+    def test_one_chart_matches_overview_without_other_sections(self):
+        query = {"username": "synthetic_user", "part": "overview"}
+        interval = {"start": "2026-09-02", "end": "2026-09-02"}
+        names = ("daily", "cumulative", "hourly", "heatmap")
+        data = self.service.analyze({**query, "charts": {name: interval for name in names}})
+        version = data["data_version"]
+        with patch("web.data._summary", side_effect=AssertionError("不应计算概况")), \
+                patch("web.data.chat_history", side_effect=AssertionError("不应计算日历")), \
+                patch("web.service.text_statistics", side_effect=AssertionError("不应分词")):
+            for name in names:
+                with self.subTest(name=name):
+                    response = self.client.post("/api/analysis", json={
+                        **query, "part": "chart", "chart": name, "charts": {name: interval}, "data_version": version,
+                    })
+                    self.assertEqual(response.get_json(), {"charts": {name: data["charts"][name]}})
+            self.assertEqual(data["charts"]["cumulative"]["counts"]["总计"], [4])
+            self.assertEqual(self.client.post("/api/analysis", json={**query, "part": "chart", "chart": "bad"}).status_code, 400)
+            self.assertEqual(self.client.post("/api/analysis", json={
+                **query, "part": "chart", "chart": "daily", "data_version": "stale",
+            }).status_code, 409)
+
+    def test_follow_latest_in_one_pass_and_reuse_unchanged_history(self):
+        day = {"start": "2026-09-01", "end": "2026-09-01"}
+        query = {"username": "synthetic_user", "part": "overview", "global": day,
+                 "charts": {"daily": day, "hourly": day}, "follow_latest": {"global": True, "daily": True, "hourly": False}}
+        first = self.service.analyze({**query, "history_version": "old"})
+        self.assertIn("history", first)
+        self.assertEqual(first["metrics"]["total"], 4)
+        self.assertEqual(first["charts"]["daily"]["count"], 4)
+        self.assertEqual(first["charts"]["hourly"]["count"], 2)
+        with patch("web.data.chat_history", side_effect=AssertionError("相同版本无需重新聚合日历")):
+            updated = self.service.analyze({**query, "history_version": first["data_version"], "follow_latest": {"global": False}})
+        self.assertNotIn("history", updated)
+        self.assertEqual(updated["metrics"]["total"], 2)
+        chart = self.service.analyze({**query, "part": "chart", "chart": "daily"})
+        self.assertEqual(chart["charts"]["daily"], first["charts"]["daily"])
+        with self.assertRaises(UserError):
+            self.service.analyze({**query, "follow_latest": {"global": "false"}})
+
+    def test_tokenizing_does_not_block_day_or_publish_into_new_workspace(self):
+        query = {"username": "synthetic_user"}
+        version = self.service.analyze({**query, "part": "overview"})["data_version"]
+        entered, release = Event(), Event()
+
+        def delayed(frame):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {}
+
+        with patch("web.service.text_statistics", side_effect=delayed), ThreadPoolExecutor(max_workers=2) as pool:
+            text = pool.submit(self.service.analyze, {**query, "part": "text", "data_version": version})
+            try:
+                self.assertTrue(entered.wait(2))
+                day = pool.submit(self.service.analyze, {**query, "day": "2026-09-02"})
+                self.assertEqual(day.result(timeout=2)["metrics"]["total"], 2)
+                # 模拟载入不同版本的合成数据，旧请求不得写入新缓存。
+                with closing(sqlite3.connect(self.root / "active/decrypted/contact.db")) as connection:
+                    connection.execute("CREATE TABLE synthetic_change (value TEXT)")
+                with patch("web.service.validate_workspace"):
+                    updated = self.service.analyze({**query, "part": "overview"})
+                self.assertNotEqual(updated["data_version"], version)
+            finally:
+                release.set()
+            with self.assertRaises(BusyError):
+                text.result(timeout=2)
+        self.assertIsNone(self.service.text_stats_cache)
+        with self.assertRaises(BusyError):
+            self.service.analyze({**query, "part": "longest", "data_version": version})
 
     def test_cumulative_chart_does_not_reset_when_dates_change(self):
         initial = self.client.post("/api/analysis", json={"username": "synthetic_user"}).get_json()
@@ -202,6 +376,22 @@ class WebTests(unittest.TestCase):
         self.client.put("/api/preferences", json=payload)
         self.assertEqual(Preferences(self.root / "preferences.json").read()["ignored_words"], ["测试"])
 
+    def test_unchanged_preferences_and_ignored_words_skip_writes(self):
+        payload = {"account": self.service.active_info["account"], "username": "synthetic_user",
+                   "remember": dict.fromkeys(("contact", "theme", "dates", "viewports"), False),
+                   "follow_latest": {"global": True}}
+        with patch("web.preferences.write_json", wraps=write_json) as write:
+            first = self.client.put("/api/preferences", json=payload).get_json()
+            # 主题记忆关闭，切换显示主题不会改变需要保存的设置。
+            for theme in ("light", "dark"):
+                saved = self.client.put("/api/preferences", json={**payload, "theme": theme})
+                self.assertEqual(saved.get_json(), first)
+            self.assertEqual(write.call_count, 1)
+            for ignored in (True, True, False, False):
+                result = self.client.put("/api/words/ignored", json={"word": "测试", "ignored": ignored})
+                self.assertEqual(result.get_json()["ignored_words"], ["测试"] if ignored else [])
+            self.assertEqual(write.call_count, 3)
+
     def test_ignore_and_restore_backfill_top_ten_without_retokenizing(self):
         vocabulary = ["word" + chr(ord("a") + i) for i in range(15)]
         content = " ".join(word for i, word in enumerate(vocabulary) for _ in range(15 - i))
@@ -215,7 +405,7 @@ class WebTests(unittest.TestCase):
             top = initial["words"][0]["词语"]
             self.assertNotIn("_word_counters", initial)
             self.assertEqual(self.client.put("/api/words/ignored", json={"word": top, "ignored": True}).status_code, 200)
-            hidden = self.client.post("/api/analysis", json={"username": "synthetic_user"}).get_json()["text_stats"]
+            hidden = self.client.post("/api/analysis", json={"username": "synthetic_user", "part": "text"}).get_json()["text_stats"]
             self.assertEqual(len(hidden["words"]), 10)
             self.assertNotIn(top, {item["词语"] for item in hidden["words"]})
             self.assertEqual(hidden["total"], initial["total"])
@@ -260,6 +450,27 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.service.active_info["valid"])
         validate.assert_called_once()
         self.assertTrue(validate.call_args.kwargs.get("force"))
+
+    def test_failed_full_verify_invalidates_cached_analysis_until_rechecked(self):
+        payload = {"username": "synthetic_user"}
+        self.assertEqual(self.client.post("/api/analysis", json=payload).status_code, 200)
+        with patch("web.service.validate_workspace", side_effect=[UserError("合成校验失败"), None]):
+            for expected in ("failed", "complete"):
+                self.client.post("/api/tasks", json={"action": "verify"})
+                for _ in range(200):
+                    if not self.service.tasks.busy:
+                        break
+                    time.sleep(.01)
+                status = self.service.status()
+                self.assertEqual(status["task"]["state"], expected)
+                self.assertEqual(status["active"]["valid"], expected == "complete")
+                if expected == "failed":
+                    self.assertTrue(status["active"]["error"])
+                    self.assertIsNone(self.service.contacts_cache)
+                    self.assertIsNone(self.service.message_cache)
+                    self.assertIsNone(self.service.text_stats_cache)
+                    self.assertEqual(self.client.post("/api/analysis", json=payload).status_code, 400)
+        self.assertEqual(self.client.get("/api/contacts").status_code, 200)
 
     def test_copy_extract_decrypt_end_to_end_preserves_preferences_and_source(self):
         source = Path(self.service.active_info["source"])

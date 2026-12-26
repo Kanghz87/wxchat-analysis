@@ -114,7 +114,7 @@ async function showDay(day) {
   dialog.showModal();
   dialog.scrollTop = 0;
   try {
-    const data = await api("/api/analysis", "POST", {username, day});
+    const data = await api("/api/analysis", "POST", {username, day, data_version: state.data?.data_version});
     if (!current()) return;
     if (!data.metrics.total) {
       status.textContent = "当前副本在这一天没有可读取的消息。";

@@ -36,7 +36,8 @@ def load_contacts(database: Path) -> pd.DataFrame:
         ).fetchall()
     frame = pd.DataFrame.from_records([tuple(row) for row in rows], columns=names)
     frame = frame.fillna("")
-    frame = frame[frame["username"].map(lambda value: isinstance(value, str) and bool(value.strip()))].copy()
+    valid = frame["username"].map(lambda value: isinstance(value, str) and bool(value.strip()))
+    frame = frame.loc[valid.astype(bool)].copy()
     frame = frame[~frame["username"].str.lower().isin(SYSTEM_CONTACTS)].copy()
     for name in ("remark", "nick_name", "alias"):
         frame[name] = frame[name].map(lambda value: value.strip() if isinstance(value, str) else "")

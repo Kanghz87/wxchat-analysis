@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from analysis.basic import message_labels
+from analysis.basic import text_mask
 from core.logging_utils import log_failure
 
 
@@ -42,7 +42,7 @@ def _tokenizer() -> Any:
 
 def text_rows(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.loc[
-        message_labels(frame).eq("文字") & frame["sender"].isin(("我", "对方")),
+        text_mask(frame) & frame["sender"].isin(("我", "对方")),
         ["sender", "content"],
     ]
 

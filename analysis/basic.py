@@ -5,6 +5,8 @@ import pandas as pd
 
 from core.message_types import REFERENCE_TYPE, message_type_label
 
+LONGEST_LIMIT = 20
+
 
 def message_labels(frame: pd.DataFrame) -> pd.Series:
     if "message_type" in frame:
@@ -13,6 +15,12 @@ def message_labels(frame: pd.DataFrame) -> pd.Series:
         labels = {kind: message_type_label(kind) for kind in frame["local_type"].dropna().unique()}
         result = frame["local_type"].map(labels).fillna("其他")
     return result.replace({"引用消息": "其他", "其他 / 未识别": "其他"})
+
+
+def text_mask(frame: pd.DataFrame) -> pd.Series:
+    # 解码时已标记文字和引用回复，判断文字无需重复整理其他类型的展示名称。
+    kinds = frame["message_type"] if "message_type" in frame else message_labels(frame)
+    return kinds.eq("文字")
 
 
 def reference_counts(frame: pd.DataFrame) -> dict[str, int]:
@@ -25,23 +33,28 @@ def reference_counts(frame: pd.DataFrame) -> dict[str, int]:
 
 
 def filter_dates(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    """按天截取只读统计区间，已排序的联系人消息可直接切片。"""
     if start > end:
         raise ValueError("起始日期不能晚于结束日期。")
-    return frame.loc[(frame["date"] >= start) & (frame["date"] <= end)].copy()
+    days = pd.Index(frame["date"], dtype=object, copy=False)
+    if days.is_monotonic_increasing:
+        return frame.iloc[days.searchsorted(start):days.searchsorted(end, side="right")]
+    return frame.loc[(days >= start) & (days <= end)]
 
 
-def summarize(frame: pd.DataFrame) -> dict[str, Any]:
+def summarize(frame: pd.DataFrame, *, daily: pd.Series | None = None) -> dict[str, Any]:
     result = {
         "total": len(frame), "mine": int((frame["sender"] == "我").sum()),
         "other": int((frame["sender"] == "对方").sum()),
-        "active_days": int(frame["date"].nunique()),
-        "text_count": int(message_labels(frame).eq("文字").sum()),
+        "active_days": 0, "text_count": int(text_mask(frame).sum()),
         "busiest_day": None, "busiest_day_count": 0, "busiest_hour": None,
     }
     if not frame.empty:
-        days = frame.groupby("date", sort=True).size()
-        result["busiest_day"] = days.idxmax()
-        result["busiest_day_count"] = int(days.max())
+        if daily is None:
+            daily = frame.groupby("date", sort=True).size()
+        result["active_days"] = len(daily)
+        result["busiest_day"] = daily.idxmax()
+        result["busiest_day_count"] = int(daily.max())
         result["busiest_hour"] = int(frame.groupby("hour", sort=True).size().idxmax())
     return result
 
@@ -57,8 +70,8 @@ def message_type_counts(frame: pd.DataFrame) -> pd.DataFrame:
     typed = typed.loc[~typed["消息类型"].isin(excluded) & typed["sender"].ne("系统")]
     if typed.empty:
         return pd.DataFrame(columns=columns)
-    totals = typed.groupby("消息类型").size()
-    counts = typed.groupby(["消息类型", "sender"]).size().unstack(fill_value=0)
+    counts = typed.groupby(["消息类型", "sender"], dropna=False).size().unstack(fill_value=0)
+    totals = counts.sum(axis=1)
     counts = counts.reindex(columns=["我", "对方"], fill_value=0)
     counts["消息数量"] = totals
     counts["占比"] = counts["消息数量"] / len(typed) * 100
@@ -67,21 +80,34 @@ def message_type_counts(frame: pd.DataFrame) -> pd.DataFrame:
     return counts[columns].sort_values(["消息数量", "消息类型"], ascending=[False, True], kind="stable").reset_index(drop=True)
 
 
-def daily_counts(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
-    index = pd.Index(pd.date_range(start, end, freq="D").date, name="日期")
+def daily_by_sender(frame: pd.DataFrame) -> pd.DataFrame:
+    """按实际有记录的日期聚合，一次请求中的各图共用。"""
+    columns = ["我", "对方", "总计"]
     if frame.empty:
-        counts = pd.DataFrame(0, index=index, columns=["我", "对方"])
-    else:
-        counts = frame.groupby(["date", "sender"]).size().unstack(fill_value=0)
-        counts = counts.reindex(index=index, columns=["我", "对方"], fill_value=0)
-    # 系统消息及未识别的发送者也属于总消息，不能丢失或误归到“对方”。
-    counts["总计"] = frame.groupby("date").size().reindex(index, fill_value=0)
-    return counts.reset_index()
+        return pd.DataFrame(columns=columns, dtype="int64")
+    counts = frame.groupby(["date", "sender"], dropna=False).size().unstack(fill_value=0)
+    # 先统计全部发送者，再取双方列，保留系统及未识别消息。
+    counts["总计"] = counts.sum(axis=1)
+    return counts.reindex(columns=columns, fill_value=0)
 
 
-def chat_history(frame: pd.DataFrame) -> dict[str, Any]:
+def daily_range(counts: pd.DataFrame, start: date, end: date, *, cumulative: bool = False) -> pd.DataFrame:
+    first = min(start, counts.index[0]) if cumulative and not counts.empty else start
+    index = pd.Index(pd.date_range(first, end, freq="D").date, name="日期")
+    daily = counts.reindex(index, fill_value=0)
+    if cumulative:
+        daily = daily.cumsum().loc[start:]
+    return daily.reset_index()
+
+
+def daily_counts(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    return daily_range(daily_by_sender(frame), start, end)
+
+
+def chat_history(frame: pd.DataFrame, *, daily: pd.Series | None = None) -> dict[str, Any]:
     """按自然日汇总全部记录，里程碑与累计图的总计口径一致。"""
-    daily = frame.groupby("date", sort=True).size()
+    if daily is None:
+        daily = frame.groupby("date", sort=True).size()
     daily = daily.loc[daily.index <= date.today()] if not daily.empty else daily
     cumulative = daily.cumsum()
     milestones = []
@@ -95,11 +121,7 @@ def chat_history(frame: pd.DataFrame) -> dict[str, Any]:
 
 def cumulative_counts(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     """从全部可读取记录开始累加；起止日期仅决定返回的显示区间。"""
-    first = min(start, frame["date"].min()) if not frame.empty else start
-    daily = daily_counts(frame, first, end)
-    senders = ["我", "对方", "总计"]
-    daily[senders] = daily[senders].cumsum()
-    return daily.loc[daily["日期"] >= start].reset_index(drop=True)
+    return daily_range(daily_by_sender(frame), start, end, cumulative=True)
 
 
 def busiest_period(daily: pd.DataFrame) -> dict[str, Any] | None:
@@ -153,16 +175,25 @@ def weekday_hour_counts(frame: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def longest_text(frame: pd.DataFrame) -> pd.DataFrame:
-    selected = frame[
-        message_labels(frame).eq("文字")
+def _longest_text_mask(frame: pd.DataFrame) -> pd.Series:
+    return (
+        text_mask(frame)
         & (frame["char_count"] > 0)
         & frame["sender"].isin(("我", "对方"))
-    ]
+    )
+
+
+def longest_text_count(frame: pd.DataFrame) -> int:
+    return min(LONGEST_LIMIT, int(_longest_text_mask(frame).sum()))
+
+
+def longest_text(frame: pd.DataFrame) -> pd.DataFrame:
+    columns = ["char_count", "timestamp", "source_db", "local_id", "sender", "content"]
+    selected = frame.loc[_longest_text_mask(frame), columns]
     result = selected.sort_values(
         ["char_count", "timestamp", "source_db", "local_id"],
         ascending=[False, True, True, True], kind="stable",
-    ).head(20)[["char_count", "sender", "timestamp", "content"]].copy()
+    ).head(LONGEST_LIMIT)[["char_count", "sender", "timestamp", "content"]].copy()
     result.columns = ["字符数", "发送者", "时间", "内容"]
     result.insert(0, "排名", range(1, len(result) + 1))
     return result.reset_index(drop=True)

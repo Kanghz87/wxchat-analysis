@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -20,14 +20,31 @@ FRAME_COLUMNS = [
 WANTED = ("local_id", "local_type", "real_sender_id", "create_time", "message_content", "compress_content", "sort_seq")
 REQUIRED = {"local_type", "real_sender_id", "create_time"}
 SENDER_RESOLUTION_VERSION = 2
+# datetime 精度为微秒，向内取整后直接比较，避免为每条消息额外构造 Timestamp。
+MIN_MESSAGE_TIME = pd.Timestamp.min.ceil("us").to_pydatetime()
+MAX_MESSAGE_TIME = pd.Timestamp.max.floor("us").to_pydatetime()
 
 
 def conversation_table(username: str) -> str:
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
 
-def contact_activity(databases: Sequence[Path], usernames: Sequence[str]) -> dict[str, datetime | None]:
+def _message_time(value: object) -> datetime | None:
+    """联系人排序和消息读取使用相同的本机时间、pandas 纳秒范围。"""
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        timestamp = datetime.fromtimestamp(value)
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+    return timestamp if MIN_MESSAGE_TIME <= timestamp <= MAX_MESSAGE_TIME else None
+
+
+def contact_activity(
+    databases: Sequence[Path], usernames: Sequence[str], *, as_of: date | None = None,
+) -> dict[str, datetime | None]:
     """读取会话是否有记录及末尾时间，不加载或解码消息正文。"""
+    today = as_of or date.today()
     latest: dict[str, datetime | None] = dict.fromkeys(usernames)
     tables = {conversation_table(username): username for username in usernames}
     for database in databases:
@@ -41,11 +58,15 @@ def contact_activity(databases: Sequence[Path], usernames: Sequence[str]) -> dic
                     value = connection.execute(f'SELECT MAX(create_time) FROM "{table}"').fetchone()[0]
                     if value is None:
                         continue
-                    try:
-                        timestamp = datetime.fromtimestamp(value)
-                        pd.Timestamp(timestamp).as_unit("ns")
-                    except (ValueError, TypeError, OSError, OverflowError):
-                        continue
+                    timestamp = _message_time(value)
+                    if timestamp is None or timestamp.date() > today:
+                        # 仅异常会话回退，避免无效或未来时间遮住其余记录。
+                        for row in connection.execute(f'SELECT create_time FROM "{table}" ORDER BY create_time DESC'):
+                            timestamp = _message_time(row[0])
+                            if timestamp is not None and timestamp.date() <= today:
+                                break
+                        else:
+                            continue
                     username = tables[table]
                     if latest[username] is None or timestamp > latest[username]:
                         latest[username] = timestamp
@@ -55,13 +76,16 @@ def contact_activity(databases: Sequence[Path], usernames: Sequence[str]) -> dic
     return latest
 
 
-def sender_mapping(connection: sqlite3.Connection) -> dict[int, str]:
+def sender_mapping(connection: sqlite3.Connection, usernames: Sequence[str] | None = None) -> dict[int, str]:
     """real_sender_id 对应当前分片 Name2Id 的 rowid，不是固定的收发方向。"""
     columns = {row[1] for row in connection.execute('PRAGMA table_info("Name2Id")')}
     if "user_name" not in columns:
         return {}
+    sql = 'SELECT rowid, user_name FROM "Name2Id"'
+    if usernames is not None:
+        sql += " WHERE user_name IN (" + ", ".join("?" for _ in usernames) + ")"
     return {
-        row[0]: row[1] for row in connection.execute('SELECT rowid, user_name FROM "Name2Id"')
+        row[0]: row[1] for row in connection.execute(sql, usernames or ())
         if isinstance(row[1], str) and row[1]
     }
 
@@ -70,11 +94,11 @@ def resolve_self_username(databases: Sequence[Path], source: str | Path) -> str 
     """从账号目录取候选 username，并用实际映射表核实；无法确认时不猜 ID=2。"""
     source_path = Path(source)
     account_folder = source_path.parent.name if source_path.name.lower() == "db_storage" else source_path.name
-    candidates = {account_folder, account_folder.rsplit("_", 1)[0]}
+    candidates = (account_folder, account_folder.rsplit("_", 1)[0])
     matches: set[str] = set()
     for database in databases:
         with closing(open_readonly(database)) as connection:
-            matches.update(set(sender_mapping(connection).values()) & candidates)
+            matches.update(name for name in sender_mapping(connection, candidates).values() if name in candidates)
     return next(iter(matches)) if len(matches) == 1 else None
 
 
@@ -89,11 +113,15 @@ def classify_sender(sender_id: int, local_type: int, mapping: dict[int, str], us
     return "未识别"
 
 
-def load_messages(databases: Sequence[Path], username: str, self_username: str | None = None) -> pd.DataFrame:
+def load_messages(
+    databases: Sequence[Path], username: str, self_username: str | None = None, *, as_of: date | None = None,
+) -> pd.DataFrame:
     table = conversation_table(username)
+    today = as_of or date.today()
+    participants = (username, self_username) if self_username else (username,)
     records = []
     warnings = []
-    bad_times = undecoded = unknown_senders = unparsed_replies = 0
+    bad_times = future_times = undecoded = unknown_senders = unparsed_replies = 0
     for database in databases:
         try:
             with closing(open_readonly(database)) as connection:
@@ -104,56 +132,56 @@ def load_messages(databases: Sequence[Path], username: str, self_username: str |
                 if missing:
                     warnings.append(f"{database.name} 会话表缺少 {', '.join(sorted(missing))}，已跳过该分片，统计不完整。")
                     continue
-                mapping = sender_mapping(connection)
+                mapping = sender_mapping(connection, participants)
                 if not mapping:
                     warnings.append(f"{database.name} 缺少有效发送者映射，无法确认的发送者会标记为“未识别”。")
-                selected = [name for name in WANTED if name in columns]
-                sql = "SELECT " + ", ".join(f'"{name}"' for name in selected) + f' FROM "{table}"'
+                # 用 NULL 补齐缺失的可选列，各分片可以按同一个顺序解包。
+                selected = ", ".join(f'"{name}"' if name in columns else "NULL" for name in WANTED)
+                sql = f'SELECT {selected} FROM "{table}"'
                 for row in connection.execute(sql):
-                    item = dict(row)
-                    try:
-                        timestamp = datetime.fromtimestamp(item["create_time"])
-                        # 保持 pandas 纳秒时间戳可表示范围，避免极端损坏值。
-                        pd.Timestamp(timestamp).as_unit("ns")
-                    except (ValueError, TypeError, OSError, OverflowError):
+                    local_id, local_type, sender_id, created, message, compressed_message, sort_seq = row
+                    timestamp = _message_time(created)
+                    if timestamp is None:
                         bad_times += 1
                         continue
+                    day = timestamp.date()
+                    if day > today:
+                        future_times += 1
+                        continue
                     content = ""
-                    kind = message_type_label(item["local_type"])
-                    is_reference = item["local_type"] == REFERENCE_TYPE
-                    if item["local_type"] == 1:
-                        plain = decode_blob_text(item.get("message_content"))
-                        compressed = decode_blob_text(item.get("compress_content"))
+                    kind = message_type_label(local_type)
+                    is_reference = local_type == REFERENCE_TYPE
+                    if local_type == 1:
+                        plain = decode_blob_text(message)
+                        compressed = decode_blob_text(compressed_message)
                         content = compressed if len(compressed) > len(plain) else plain
                         undecoded += not bool(content)
-                    elif item["local_type"] in (REFERENCE_TYPE, 49):
-                        reply = reference_reply(item.get("message_content"), item.get("compress_content"))
+                    elif local_type in (REFERENCE_TYPE, 49):
+                        reply = reference_reply(message, compressed_message)
                         if reply is not None:
                             kind, content = reply
                             is_reference = True
                         elif is_reference:
                             kind = "其他"
                             unparsed_replies += 1
-                    sender = classify_sender(item["real_sender_id"], item["local_type"], mapping, username, self_username)
+                    sender = classify_sender(sender_id, local_type, mapping, username, self_username)
                     unknown_senders += sender == "未识别"
-                    records.append({
-                        "timestamp": timestamp, "date": timestamp.date(),
-                        "hour": timestamp.hour, "weekday": timestamp.weekday(),
-                        "sender": sender,
-                        "local_type": item["local_type"], "content": content,
-                        "char_count": len(content), "sort_seq": item.get("sort_seq") or 0,
-                        "local_id": item.get("local_id") or 0, "source_db": database.name,
-                        "message_type": kind, "is_reference": is_reference,
-                    })
+                    records.append((
+                        timestamp, day, timestamp.hour, timestamp.weekday(), sender, local_type,
+                        content, len(content), sort_seq or 0, local_id or 0, database.name, kind, is_reference,
+                    ))
         except sqlite3.DatabaseError as error:
             log_failure("读取消息分片", error)
             warnings.append(f"{database.name} 读取失败，统计不完整；请重新初始化。")
     frame = pd.DataFrame.from_records(records, columns=FRAME_COLUMNS)
+    del records
     frame["timestamp"] = pd.to_datetime(frame["timestamp"])
     if not frame.empty:
-        frame = frame.sort_values(["timestamp", "sort_seq", "source_db", "local_id"], kind="stable").reset_index(drop=True)
+        frame = frame.sort_values(["timestamp", "sort_seq", "source_db", "local_id"], kind="stable", ignore_index=True)
     if bad_times:
         warnings.append(f"{bad_times} 条消息时间无效，已排除；统计不完整。")
+    if future_times:
+        warnings.append(f"{future_times} 条消息的日期晚于今天，已暂时排除。到对应日期后会自动计入。")
     if undecoded:
         warnings.append(f"{undecoded} 条文字消息未能解析正文；已计入消息数量，不列入最长文字消息。")
     if unknown_senders:

@@ -53,7 +53,8 @@ class Preferences:
 
     def save(self, payload: dict, account: str) -> dict:
         with self.lock:
-            result = self._read()
+            previous = self._read()
+            result = deepcopy(previous)
             result.pop("warning", None)
             flags = payload.get("remember", {})
             if not isinstance(flags, dict) or any(not isinstance(flags.get(key), bool) for key in OPTIONS):
@@ -102,8 +103,9 @@ class Preferences:
                     saved.pop("views")
                 if not saved:
                     del result["accounts"][key]
-            write_json(self.path, result)
-            return deepcopy(result)
+            if result != previous:
+                write_json(self.path, result)
+            return result
 
     def set_ignored_word(self, word: str, ignored: bool) -> list[str]:
         word = self._word(word)
@@ -111,12 +113,14 @@ class Preferences:
             raise UserError("词语忽略选项必须为开启或关闭。")
         with self.lock:
             result = self._read()
-            result.pop("warning", None)
+            repair = result.pop("warning", None)
             words = result["ignored_words"]
             if ignored and word not in words:
                 words.append(word)
             elif not ignored and word in words:
                 words.remove(word)
+            elif not repair:
+                return list(words)
             write_json(self.path, result)
             return list(words)
 
