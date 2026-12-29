@@ -8,10 +8,10 @@ from threading import Lock, RLock
 from uuid import uuid4
 
 from analysis.text_stats import text_statistics, visible_text_statistics
-from core.contacts import load_contacts
+from core.contacts import contact_names, is_group, load_contacts, member_names
 from core.errors import UserError
 from core.key_extract import extract_keys, verify_key
-from core.messages import contact_activity, load_messages, resolve_self_username
+from core.messages import contact_activity, group_usernames, load_messages, resolve_self_username
 from core.paths import WORKSPACE_ROOT, discover_data_path, message_databases
 from core.refresh import refresh_workspace
 from core.version import VERIFIED_VERSION, detect_version
@@ -45,7 +45,7 @@ class Service:
         self.analysis_day = date.today()
         self.message_paths: tuple[Path, ...] = ()
         self.self_username = None
-        self.contacts_cache = self.message_cache = self.text_stats_cache = None
+        self.contacts_cache = self.groups_cache = self.message_cache = self.text_stats_cache = None
 
     def startup(self) -> None:
         self.tasks.submit("validate", self._startup)
@@ -134,7 +134,23 @@ class Service:
             raise BusyError("当前账号已切换，请等待页面刷新。")
         return account
 
-    def contacts(self, account: str | None = None) -> list[dict]:
+    def _groups(self, database: Path) -> list[dict]:
+        names = contact_names(database)
+        groups = sorted(names.keys() | group_usernames(self.message_paths))
+        latest = contact_activity(self.message_paths, groups, as_of=self.analysis_day)
+        result = []
+        for group in groups:
+            last = latest[group]
+            if group not in names and last is None:
+                continue
+            labels = names.get(group, (group,))
+            result.append({
+                "username": group, "display_name": labels[0], "label": " · ".join(labels),
+                "has_messages": last is not None, "last_message_time": last.isoformat() if last else "",
+            })
+        return result
+
+    def contacts(self, account: str | None = None, *, groups: bool = False) -> list[dict]:
         if self.tasks.busy:
             raise BusyError("正在处理本地数据库，请等待完成。")
         with self.lock:
@@ -144,10 +160,15 @@ class Service:
                 # 跨天后原先排除的记录可能已可读取，旧日历和分词结果也要失效。
                 self._reset_analysis(uuid4().hex)
                 self.active_info = {**self.active_info, "data_version": self.data_version}
-            if self.contacts_cache is None:
-                plain = self.root / "active" / "decrypted"
-                contacts = load_contacts(plain / "contact.db")
+            plain = self.root / "active" / "decrypted"
+            if not self.message_paths:
                 self.message_paths = tuple(message_databases(plain))
+            if groups:
+                if self.groups_cache is None:
+                    self.groups_cache = self._groups(plain / "contact.db")
+                return self.groups_cache
+            if self.contacts_cache is None:
+                contacts = load_contacts(plain / "contact.db")
                 latest = contact_activity(self.message_paths, contacts["username"].tolist(), as_of=self.analysis_day)
                 contacts["has_messages"] = contacts["username"].map(lambda username: latest[username] is not None)
                 contacts["last_message_time"] = contacts["username"].map(lambda username: latest[username].isoformat() if latest[username] else "")
@@ -179,19 +200,24 @@ class Service:
         if part not in ("full", "overview", "chart", "text", "longest"):
             raise UserError("分析请求无效。")
         with self.lock:
-            available = self.contacts(payload.get("account"))
+            username = payload.get("username")
+            group = is_group(username)
+            available = self.contacts(payload.get("account"), groups=group)
             version = self.data_version
             if payload.get("data_version", version) != version:
                 raise BusyError("分析副本已变化，请重新加载。")
-            username = payload.get("username")
             if not any(item["username"] == username for item in available):
-                raise UserError("所选联系人不在当前通讯录中，请重新选择。")
+                raise UserError("当前副本中没有找到所选会话，请重新选择。")
             if self.message_cache is None or self.message_cache[0] != username:
                 if self.self_username is None:
                     self.self_username = resolve_self_username(self.message_paths, self.active_info["source"])
                     if self.self_username is None:
                         raise UserError("无法确认本账号发送者映射，请从实际微信账号目录重新初始化。")
                 frame = load_messages(self.message_paths, username, self.self_username, as_of=self.analysis_day)
+                if group:
+                    members = frame["member"].dropna().unique().tolist()
+                    names = member_names(self.root / "active/decrypted/contact.db", members, self.self_username)
+                    frame["member_name"] = frame["member"].map(names)
                 self.message_cache = (username, frame, len(self.message_paths))
                 self.text_stats_cache = None
             messages = self.message_cache

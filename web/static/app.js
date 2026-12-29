@@ -6,6 +6,7 @@ const initialPreferences = JSON.parse($("initial-preferences").textContent);
 const state = {
   preferences: initialPreferences,
   status: null, contacts: [], contactsLoaded: false, account: "", username: "", dates: {}, viewports: {},
+  groupMode: false, contactSerial: 0, loadingContacts: false, membersExpanded: false,
   data: null, dataUsername: "", hourly: null, rendering: false, analysisSerial: 0,
   busy: false, loadingAnalysis: false, initializing: false, inspected: false,
   typeExpanded: false, activityVisible: true,
@@ -15,6 +16,7 @@ const state = {
   updatePending: false, updateBaseline: null,
 };
 const number = value => Number(value || 0).toLocaleString("zh-CN");
+function otherLabel() { return state.groupMode ? "其他成员" : "对方"; }
 function say(message, error = false) {
   $("message").hidden = !message;
   $("message").textContent = message;
@@ -58,7 +60,7 @@ function table(target, columns, rows, message) {
   const head = element.createTHead().insertRow();
   columns.forEach(name => {
     const th = document.createElement("th");
-    th.textContent = name;
+    th.textContent = name === "对方发送" ? otherLabel() + "发送" : name;
     head.append(th);
   });
   const body = element.createTBody();
@@ -87,10 +89,28 @@ function table(target, columns, rows, message) {
         cell.textContent = name === "占比" ? Number(value).toFixed(1) + "%" :
           name === "时间" ? String(value).replace("T", " ").slice(0, 19) : String(value);
         if (typeof value === "number") cell.className = "numeric";
+        if (target === "member-table" && name === "占比") cell.style.setProperty("--share", value + "%");
       }
     }
   }
   $(target).append(element);
+}
+function renderMembers(group) {
+  $("group-members").hidden = $("member-link").hidden = !group;
+  if (!group) {
+    state.membersExpanded = false;
+    $("member-table").replaceChildren();
+    return;
+  }
+  const {speakers, ranking} = group;
+  $("member-count").textContent = "发言人数 " + number(speakers) + " 人";
+  if (speakers <= 10) state.membersExpanded = false;
+  table("member-table", ["排名", "成员", "消息数量", "占比", "活跃天数"],
+    state.membersExpanded ? ranking : ranking.slice(0, 10), "所选日期内没有可识别的发言成员。");
+  const toggle = $("member-toggle");
+  toggle.hidden = speakers <= 10;
+  toggle.setAttribute("aria-expanded", String(state.membersExpanded));
+  toggle.textContent = state.membersExpanded ? "收起，只显示前十名" : "查看全部 " + number(speakers) + " 人";
 }
 function renderMessageTypes(types) {
   const hiddenCount = Math.max(0, types.length - 3);
@@ -104,14 +124,14 @@ function renderMessageTypes(types) {
 function renderTextStatistics(stats, wordsOnly = false) {
   if (!wordsOnly) {
     $("text-metrics").hidden = false;
-    metric("text-metrics", [["总计", "total"], ["我发送", "me"], ["对方发送", "other"]].map(([label, scope]) =>
+    metric("text-metrics", [["总计", "total"], ["我发送", "me"], [otherLabel() + "发送", "other"]].map(([label, scope]) =>
       [label + " · 汉字数", number(stats[scope].chinese_chars), "所有字符数：" + number(stats[scope].all_chars)]));
   }
   const warning = stats.warning;
   $("text-warning").hidden = !warning;
   $("text-warning").textContent = warning;
   table("word-table", ["词语", "总次数", "我发送", "对方发送", "操作"], stats.words,
-    warning ? "高频词暂不可用。" : "该联系人的全部记录中没有通过过滤的词语。");
+    warning ? "高频词暂不可用。" : "当前会话的全部记录中没有通过过滤的词语。");
   renderIgnoredWords();
 }
 async function loadTextStatistics(wordsOnly = false) {
@@ -198,22 +218,23 @@ async function loadLongest() {
 }
 function renderSummary(data, historyChanged = true) {
   if (historyChanged) renderHistory(data.history);
+  renderMembers(data.group);
   const s = data.metrics;
   metric("metrics", [["总消息", number(s.total)], ["我发送", number(s.mine)],
-    ["对方发送", number(s.other)], ["活跃天数", number(s.active_days)], ["文字消息", number(s.text_count)]]);
+    [otherLabel() + "发送", number(s.other)], ["活跃天数", number(s.active_days)], ["文字消息", number(s.text_count)]]);
   metric("peak-metrics", [["消息最多的一天", s.busiest_day || "—", number(s.busiest_day_count) + " 条"],
     ["最活跃小时段", s.busiest_hour == null ? "—" :
       String(s.busiest_hour).padStart(2, "0") + ":00–" + String(s.busiest_hour + 1).padStart(2, "0") + ":00"]]);
   $("sender-note").textContent = data.system_count || data.unknown_count ?
-    "含 " + number(data.system_count) + " 条系统消息、" + number(data.unknown_count) + " 条未识别消息，未计入双方发送。" : "";
-  metric("reference-metrics", [["引用次数", number(data.references.total)], ["我引用", number(data.references.mine)], ["对方引用", number(data.references.other)]]);
+    "含 " + number(data.system_count) + " 条系统消息、" + number(data.unknown_count) + " 条未识别消息，未计入个人发送量。" : "";
+  metric("reference-metrics", [["引用次数", number(data.references.total)], ["我引用", number(data.references.mine)], [otherLabel() + "引用", number(data.references.other)]]);
   renderMessageTypes(data.types);
   if (data.text_stats) renderTextStatistics(data.text_stats);
   else if (state.textVersion !== data.data_version) loadTextStatistics();
   $("longest-count").textContent = (data.longest_count ?? data.longest.length) + " 条";
   loadLongest();
   const available = data.available;
-  $("available-range").textContent = data.empty ? "该联系人暂无聊天记录。" :
+  $("available-range").textContent = data.empty ? "当前会话暂无聊天记录。" :
     "聊天记录：" + available.first + " 至 " + available.last + " · 共 " + number(available.count) + " 条";
   $("analysis-warnings").replaceChildren();
   const warnings = [...data.warnings];
@@ -233,18 +254,19 @@ function renderUpdateSummary(data) {
   const copied = state.status?.active?.copied_at ?
     state.status.active.copied_at.replace("T", " ").slice(0, 16) : "";
   const parts = [];
+  const subject = state.groupMode ? "当前群聊" : "当前联系人";
   if (data.empty) {
-    parts.push("该联系人暂无聊天记录");
+    parts.push(subject + "暂无聊天记录");
   } else {
     const available = data.available;
     const baseline = state.updateBaseline;
     if (baseline && baseline.username === state.username && Number.isFinite(baseline.count)) {
       const added = available.count - baseline.count;
-      if (added > 0) parts.push("当前联系人新增 " + number(added) + " 条");
-      else if (added === 0) parts.push("当前联系人没有新增消息");
-      else parts.push("当前联系人现有 " + number(available.count) + " 条");
+      if (added > 0) parts.push(subject + "新增 " + number(added) + " 条");
+      else if (added === 0) parts.push(subject + "没有新增消息");
+      else parts.push(subject + "现有 " + number(available.count) + " 条");
     } else {
-      parts.push("当前联系人共 " + number(available.count) + " 条");
+      parts.push(subject + "共 " + number(available.count) + " 条");
     }
     parts.push("记录截止 " + available.last);
   }
@@ -264,8 +286,8 @@ function updateDisabled() {
   $("decrypt").disabled = state.busy || !pending || !Object.keys(pending.keys).length || !Object.values(pending.keys).every(Boolean);
   $("version").disabled = state.busy;
   $("data-path").disabled = state.busy;
-  $("contact-toggle").disabled = state.busy || !state.contacts.length;
-  $("contact-search").disabled = state.busy;
+  $("select-friends").disabled = $("select-groups").disabled = state.busy;
+  $("contact-toggle").disabled = $("contact-search").disabled = state.busy || !state.contacts.length;
   if (state.busy) closeContactPicker();
   const loading = state.busy || state.loadingAnalysis;
   document.querySelectorAll("input[type=date]").forEach(input => { input.disabled = loading; });
@@ -283,6 +305,7 @@ function clearAnalysis() {
   state.loadingAnalysis = false; state.rendering = false;
   if ($("day-dialog").open) $("day-dialog").close();
   $("analysis-content").hidden = true;
+  renderMembers(null);
   $("available-range").textContent = "";
   $("analysis-warnings").replaceChildren();
   $("update-summary").hidden = true;
@@ -438,6 +461,8 @@ async function pollStatus() {
       clearTimeout(state.saveTimer); state.saveTimer = null; state.saveAgain = false;
       $("save-status").textContent = "";
       state.account = status.active.account || "";
+      const remembered = state.preferences.accounts?.[state.account]?.selected_contact;
+      state.groupMode = !!state.preferences.remember.contact && typeof remembered === "string" && remembered.endsWith("@chatroom");
       state.dates = {}; state.viewports = {}; state.followLatest = {};
       state.username = ""; state.contacts = []; state.contactsLoaded = false;
       state.updatePending = false; state.updateBaseline = null;
@@ -464,7 +489,7 @@ async function pollStatus() {
       if (completedVerify) say("完整校验通过，数据库完整性检查正常。");
     }
     const versionChanged = state.data?.data_version && state.data.data_version !== status.active.data_version;
-    const needsContacts = !state.contactsLoaded || accountChanged || completedUpdate || versionChanged;
+    const needsContacts = (!state.contactsLoaded && !state.loadingContacts) || accountChanged || completedUpdate || versionChanged;
     if (status.active.valid && !state.busy && needsContacts) {
       await loadContacts(!accountChanged && !!state.username);
     }
@@ -555,6 +580,10 @@ function installEvents() {
   });
   installContactEvents();
   installDateEvents();
+  $("member-toggle").addEventListener("click", () => {
+    state.membersExpanded = !state.membersExpanded;
+    renderMembers(state.data?.group);
+  });
   $("type-toggle").addEventListener("click", () => {
     state.typeExpanded = !state.typeExpanded;
     renderMessageTypes(state.data?.types || []);

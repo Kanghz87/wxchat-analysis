@@ -211,6 +211,31 @@ test("新范围请求失败或被更新请求替代时不提交旧响应", async
   assert.equal(stale.state.dates.global.end, "2026-10-02");
 });
 
+test("无效的统一和单图日期恢复到各自的有效范围，不请求分析", () => {
+  const h = setup();
+  h.state.dates.daily = {start: "2026-09-12", end: "2026-09-20"};
+  h.state.followLatest.global = true;
+  const controls = ["global", "daily"].map(range => ({dataset: {range},
+    addEventListener(name, handler) { this[name] = handler; }}));
+  h.context.document.querySelectorAll = selector => selector === ".date-controls" ? controls : [];
+  h.context.installDateEvents();
+  h.context.updateDateInputs();
+  const saved = plain(h.state.dates);
+  for (const control of controls) {
+    const name = control.dataset.range;
+    h.element(name + "-start").min = "1970-01-01";
+    for (const [field, value] of [["start", "2026-10-03"], ["end", ""], ["end", "2026-10-08"], ["start", "1969-12-31"]]) {
+      h.element(name + "-" + field).value = value;
+      control.change();
+      assert.equal(h.element(name + "-start").value, saved[name].start);
+      assert.equal(h.element(name + "-end").value, saved[name].end);
+    }
+  }
+  assert.equal(h.element("follow-global").checked, true);
+  assert.deepEqual(plain(h.state.dates), saved);
+  assert.equal(h.requests.length, 0);
+});
+
 test("统一或独立筛选失败时恢复之前的日期、跟随和缩放", async () => {
   const h = setup();
   h.state.data.charts = {daily: {count: 7}};
@@ -231,6 +256,32 @@ test("统一或独立筛选失败时恢复之前的日期、跟随和缩放", as
   await h.setFollowLatest("hourly", true);
   assert.equal(h.element("follow-hourly").checked, false);
   assert.equal(h.state.data, original);
+});
+
+test("小时图首次绘制不重复更新柱高，缩放和换主题保留可见统计", async () => {
+  const h = setup();
+  const gd = h.element("hourly-chart");
+  gd.addEventListener = h.context.document.addEventListener = () => {};
+  const updates = [];
+  h.context.Plotly.restyle = (_, change) => updates.push(change.y[0]);
+  const data = {dates: ["2026-09-01", "2026-09-02", "2026-09-03"],
+    bounds: ["2026-09-01", "2026-09-03T23:59:59.999"], counts: {"总计": [1, 2, 4]},
+    hours: [1, 2, 4].map(count => [count, ...Array(23).fill(0)])};
+  h.state.data.charts = {hourly: data};
+  await h.context.renderHourly(data);
+  assert.equal(gd.traces[0].y[0], 7);
+  assert.equal(gd.dataset.count, 7);
+  assert.equal(updates.length, 0);
+  gd.layout.xaxis2.range = ["2026-09-02", data.bounds[1]];
+  gd.handlers.plotly_relayout({"xaxis2.range": gd.layout.xaxis2.range});
+  assert.equal(updates[0][0], 6);
+  assert.equal(gd.dataset.start, "2026-09-02");
+  assert.equal(h.state.viewports.hourly[0], "2026-09-02T00:00:00.000Z");
+  h.context.document.documentElement.dataset.theme = "dark";
+  await h.context.renderHourly(data);
+  assert.equal(gd.traces[0].y[0], 6);
+  assert.equal(gd.dataset.count, 6);
+  assert.equal(updates.length, 1);
 });
 
 test("高活跃使用独立形状图例，隐藏状态与说明随重绘保留", async () => {
@@ -479,6 +530,77 @@ test("联系人按记录筛选与最近时间排序，搜索仍匹配昵称和�
   assert.equal(h.listedContacts("old-id")[0].username, "older");
   h.state.contactList = {only_with_messages: false, sort: "name"};
   assert.deepEqual(plain(h.listedContacts()).map(item => item.username), ["older", "recent", "empty"]);
+});
+
+test("切换到群聊后可以搜索群名，趋势和发言榜显示群成员，切回好友清空榜单", async () => {
+  const h = setup();
+  const group = {username: "team@chatroom", display_name: "小组", label: "小组 · 演示群", has_messages: true};
+  h.replies.push({contacts: [group]}, available("2026-10-02"));
+  await h.context.switchConversation(true);
+  assert.equal(h.requests[0].url, "/api/contacts?account=synthetic_account&kind=group");
+  assert.equal(h.requests[1].body.username, group.username);
+  for (const query of ["演示群", "小组", "team"]) assert.equal(h.listedContacts(query)[0].username, group.username);
+  assert.equal(h.element("select-groups")["aria-pressed"], "true");
+  const daily = {bounds: ["2026-09-01", "2026-10-02T23:59:59.999"],
+    dates: ["2026-09-01", "2026-10-02"], counts: {"我": [1, 2], "对方": [2, 3], "总计": [3, 5]}};
+  h.state.data.charts = {daily};
+  await h.renderTrend("daily", daily);
+  const trace = h.element("daily-chart").traces[1];
+  assert.equal(trace.name, "其他成员");
+  assert.match(trace.hovertemplate, /其他成员/);
+  h.context.table = (target, columns, rows) => { h.element(target).rows = rows; };
+  const stats = {speakers: 11, ranking: Array.from({length: 11}, (_, i) => ({"排名": i + 1}))};
+  h.context.renderMembers(stats);
+  assert.equal(h.element("member-count").textContent, "发言人数 11 人");
+  assert.equal(h.element("member-table").rows.length, 10);
+  assert.equal(h.element("member-toggle").hidden, false);
+  h.state.membersExpanded = true;
+  h.context.renderMembers(stats);
+  assert.equal(h.element("member-table").rows.length, 11);
+  h.replies.push({contacts: []});
+  await h.context.switchConversation(false);
+  assert.equal(h.element("group-members").hidden, true);
+  assert.equal(h.element("member-link").hidden, true);
+  assert.equal(h.element("analysis").hidden, false);
+  assert.equal(h.state.username, "");
+  assert.equal(h.context.otherLabel(), "对方");
+});
+
+test("群聊列表加载期间轮询不重复请求，切回好友后忽略迟到的群列表", async () => {
+  const h = setup();
+  const fetch = h.context.fetch;
+  let resolveGroups, calls = 0;
+  h.context.fetch = (url, options) => {
+    if (!url.includes("kind=group")) return fetch(url, options);
+    calls++;
+    assert.equal(calls, 1);
+    return new Promise(resolve => { resolveGroups = resolve; });
+  };
+  const pending = h.context.switchConversation(true);
+  h.replies.push({active: {valid: true, account: h.state.account}, today: h.state.status.today});
+  await h.pollStatus();
+  assert.equal(calls, 1);
+  h.replies.push({contacts: [{username: "friend", has_messages: true}]}, available("2026-10-02"));
+  await h.context.switchConversation(false);
+  resolveGroups({ok: true, json: async () => ({contacts: [{username: "slow@chatroom", has_messages: true}]})});
+  await pending;
+  assert.equal(h.state.username, "friend");
+  assert.equal(h.state.contacts[0].username, "friend");
+  assert.equal(h.state.loadingContacts, false);
+});
+
+test("记住群聊后重新打开页面直接加载上次选择的群", async () => {
+  const h = setup();
+  h.state.account = "";
+  h.state.preferences.remember.contact = true;
+  h.state.preferences.accounts.synthetic_account = {selected_contact: "team@chatroom"};
+  h.replies.push({active: {valid: true, account: "synthetic_account"}, today: h.state.status.today},
+    {contacts: [{username: "another@chatroom", has_messages: true}, {username: "team@chatroom", has_messages: true}]},
+    available("2026-10-02"));
+  await h.pollStatus();
+  assert.equal(h.state.groupMode, true);
+  assert.match(h.requests[1].url, /kind=group/);
+  assert.equal(h.state.username, "team@chatroom");
 });
 
 test("更改排序或名单筛选在本地完成，只有当前好友被筛除才重新分析", async () => {

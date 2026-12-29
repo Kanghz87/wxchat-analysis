@@ -93,7 +93,7 @@ def create_app(service: Service | None = None, initialize: bool = True) -> Flask
 
     @app.get("/api/contacts")
     def contacts():
-        return jsonify(contacts=service.contacts(request.args.get("account")))
+        return jsonify(contacts=service.contacts(request.args.get("account"), groups=request.args.get("kind") == "group"))
 
     @app.post("/api/analysis")
     def analysis():

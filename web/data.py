@@ -6,7 +6,7 @@ import pandas as pd
 
 from analysis.basic import (
     busiest_period, chat_history, daily_by_sender, daily_range, filter_dates, hourly_counts,
-    longest_text, longest_text_count, message_type_counts, reference_counts, summarize, weekday_hour_counts,
+    longest_text, longest_text_count, member_ranking, message_type_counts, reference_counts, summarize, weekday_hour_counts,
 )
 from analysis.text_stats import character_counts, text_rows
 from core.errors import UserError
@@ -69,9 +69,16 @@ def analysis_data(frame: pd.DataFrame, request: dict, shards: int, *, include_hi
         key not in ("global", *CHARTS) or not isinstance(value, bool) for key, value in following.items()
     ):
         raise UserError("图表日期参数无效。")
-    first = frame["date"].min() if not frame.empty else date.today()
-    last = frame["date"].max() if not frame.empty else date.today()
-    latest = min(last, date.today())
+    # 本次请求中的日期边界和各图切片共用同一个索引及其排序检查结果。
+    days = pd.Index(frame["date"], dtype=object, copy=False)
+    today = date.today()
+    if days.empty:
+        first = last = today
+    elif days.is_monotonic_increasing:
+        first, last = days[0], days[-1]
+    else:
+        first, last = days.min(), days.max()
+    latest = min(last, today)
     result = {"charts": {}}
     by_day = None
     if part == "chart":
@@ -84,12 +91,17 @@ def analysis_data(frame: pd.DataFrame, request: dict, shards: int, *, include_hi
     else:
         names = CHARTS
         global_start, global_end = interval(request.get("global"), first, last, latest if following.get("global") else None)
-        selected = frame if global_start <= first and global_end >= last else filter_dates(frame, global_start, global_end)
+        selected = frame
+        if global_start > first or global_end < last:
+            selected = filter_dates(frame, global_start, global_end, days=days)
         if part == "longest":
             return {"longest": records(longest_text(selected))}
         by_day = daily_by_sender(frame)
         totals = by_day["总计"]
         result.update(_summary(selected, totals.loc[global_start:global_end]))
+        if "member" in selected:
+            ranking = member_ranking(selected)
+            result["group"] = {"speakers": len(ranking), "ranking": records(ranking)}
         result["available"] = {"first": first.isoformat(), "last": last.isoformat(), "count": len(frame), "shards": shards}
         result["empty"] = frame.empty
         result["warnings"] = frame.attrs.get("warnings", [])
@@ -105,7 +117,7 @@ def analysis_data(frame: pd.DataFrame, request: dict, shards: int, *, include_hi
         if selected is not None and (start, end) == (global_start, global_end):
             chart_frame = selected
         else:
-            chart_frame = filter_dates(frame, start, end)
+            chart_frame = filter_dates(frame, start, end, days=days)
         # 选择没有数据的历史日期允许空图，右端始终不超过最新记录及今天。
         if end > last:
             end = last

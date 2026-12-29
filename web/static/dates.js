@@ -88,8 +88,13 @@ function installDateEvents() {
   document.querySelectorAll(".date-controls").forEach(controls => {
     controls.addEventListener("change", () => {
       const name = controls.dataset.range;
-      const start = $(name + "-start").value, end = $(name + "-end").value;
-      if (!start || !end || start > end || end > state.status.today) { say("请选择有效的起止日期，不能选择未来日期。", true); return; }
+      const startInput = $(name + "-start");
+      const start = startInput.value, end = $(name + "-end").value;
+      if (!start || !end || start < startInput.min || start > end || end > state.status.today) {
+        updateDateInputs();
+        say("日期无效，已恢复上次的日期范围。起始日期不能晚于结束日期，也不能选择未来日期。", true);
+        return;
+      }
       applyDateRange(name, start, end);
     });
   });

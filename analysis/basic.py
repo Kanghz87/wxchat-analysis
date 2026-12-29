@@ -32,11 +32,12 @@ def reference_counts(frame: pd.DataFrame) -> dict[str, int]:
     }
 
 
-def filter_dates(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+def filter_dates(frame: pd.DataFrame, start: date, end: date, *, days: pd.Index | None = None) -> pd.DataFrame:
     """按天截取只读统计区间，已排序的联系人消息可直接切片。"""
     if start > end:
         raise ValueError("起始日期不能晚于结束日期。")
-    days = pd.Index(frame["date"], dtype=object, copy=False)
+    if days is None:
+        days = pd.Index(frame["date"], dtype=object, copy=False)
     if days.is_monotonic_increasing:
         return frame.iloc[days.searchsorted(start):days.searchsorted(end, side="right")]
     return frame.loc[(days >= start) & (days <= end)]
@@ -57,6 +58,18 @@ def summarize(frame: pd.DataFrame, *, daily: pd.Series | None = None) -> dict[st
         result["busiest_day_count"] = int(daily.max())
         result["busiest_hour"] = int(frame.groupby("hour", sort=True).size().idxmax())
     return result
+
+
+def member_ranking(frame: pd.DataFrame) -> pd.DataFrame:
+    """仅统计当前范围内能核实的群成员，按账号合并分片，同名成员独立排名。"""
+    label = "member_name" if "member_name" in frame else "member"
+    ranked = frame.groupby("member").agg(
+        成员=(label, "first"), 消息数量=("date", "size"), 活跃天数=("date", "nunique"),
+    )
+    ranked = ranked.sort_values("消息数量", ascending=False, kind="stable").reset_index(drop=True)
+    ranked.insert(0, "排名", range(1, len(ranked) + 1))
+    ranked["占比"] = ranked["消息数量"] / max(1, ranked["消息数量"].sum()) * 100
+    return ranked
 
 
 def message_type_counts(frame: pd.DataFrame) -> pd.DataFrame:
@@ -194,6 +207,8 @@ def longest_text(frame: pd.DataFrame) -> pd.DataFrame:
         ["char_count", "timestamp", "source_db", "local_id"],
         ascending=[False, True, True, True], kind="stable",
     ).head(LONGEST_LIMIT)[["char_count", "sender", "timestamp", "content"]].copy()
+    if "member_name" in frame:
+        result["sender"] = frame.loc[result.index, "member_name"]
     result.columns = ["字符数", "发送者", "时间", "内容"]
     result.insert(0, "排名", range(1, len(result) + 1))
     return result.reset_index(drop=True)

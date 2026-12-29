@@ -193,6 +193,9 @@ select { width: auto; }
   border-radius: 16px; background: var(--card); box-shadow: var(--shadow-soft);
 }
 .contact-list-options { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+.conversation-switch { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
+.conversation-switch button { border: 0; padding: 6px 20px; background: transparent; color: var(--muted); }
+.conversation-switch button[aria-pressed="true"] { color: var(--accent-strong); font-weight: 600; background: var(--card); box-shadow: 0 1px 4px #0001; }
 .contact-list-options > label:last-child { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13.5px; }
 .contact-list-options select { margin: 0; padding: 5px 9px; border-radius: 8px; font-size: 13.5px; }
 .contact-picker { position: relative; }
@@ -320,6 +323,12 @@ select { width: auto; }
 
 /* Tables */
 .table-wrap { overflow: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: 12px; }
+#member-count { color: var(--accent-strong); background: var(--accent-soft); padding: 4px 11px; border-radius: 20px; font-size: 14px; font-weight: 600; }
+#member-table { max-height: 520px; }
+#member-table td:nth-child(2) { min-width: 8em; overflow-wrap: anywhere; }
+#member-table tr:nth-child(-n+3) td:first-child { font-weight: 700; color: var(--accent-strong); }
+#member-table td:nth-child(4) { min-width: 7em; }
+#member-table td:nth-child(4)::after { content: ""; display: block; margin-top: 4px; height: 4px; border-radius: 4px; background: linear-gradient(to right, var(--accent) var(--share), var(--border) var(--share)); }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; }

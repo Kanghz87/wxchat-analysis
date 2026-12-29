@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from analysis.text_stats import text_statistics
+from analysis.text_stats import text_statistics, visible_text_statistics
 from core.message_types import REFERENCE_TYPE
 from core.messages import FRAME_COLUMNS, conversation_table, load_messages
 from tests import test_core as fixtures
@@ -50,6 +50,16 @@ class TextStatisticsTests(unittest.TestCase):
         many = text_statistics(frame_of([("我", 1, " ".join(word for i, word in enumerate(vocabulary) for _ in range(15 - i)))]))
         self.assertEqual([row["词语"] for row in many["words"]], vocabulary[:10])
         self.assertEqual([row["总次数"] for row in many["words"]], list(range(15, 5, -1)))
+
+    def test_ignored_words_preserve_tie_order_and_restore_original_ranking(self) -> None:
+        words = ["word" + letter for letter in "abcdefghijklmn"]
+        stats = text_statistics(frame_of([("我", 1, " ".join(words))]))
+        hidden = visible_text_statistics(stats, [words[0], words[3], "absent"])
+        self.assertEqual([row["词语"] for row in hidden["words"]], words[1:3] + words[4:12])
+        self.assertEqual(visible_text_statistics(stats, words)["words"], [])
+        restored = visible_text_statistics(stats, [])
+        self.assertEqual([row["词语"] for row in restored["words"]], words[:10])
+        self.assertNotIn("_word_counters", restored)
 
     def test_cross_shard_zstd_and_quoted_reply(self) -> None:
         fixture = fixtures.CoreTests()

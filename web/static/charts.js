@@ -80,10 +80,10 @@ async function renderTrend(name, data) {
   if (!data.bounds) { emptyChart(name + "-chart"); return; }
   const colors = palette();
   const traces = ["我", "对方", "总计"].map((sender, index) => ({
-    type: "scatter", mode: "lines+markers", name: sender, x: data.dates, y: data.counts[sender],
+    type: "scatter", mode: "lines+markers", name: sender === "对方" ? otherLabel() : sender, x: data.dates, y: data.counts[sender],
     line: {color: [colors.mine, colors.other, colors.total][index], width: 2, shape: name === "cumulative" ? "linear" : "spline", smoothing: .5},
     marker: {size: 4}, fill: index === 2 ? "tozeroy" : "none", fillcolor: "rgba(11,157,107,.10)",
-    hovertemplate: sender + "：%{y:,.0f} 条<extra></extra>",
+    hovertemplate: (sender === "对方" ? otherLabel() : sender) + "：%{y:,.0f} 条<extra></extra>",
   }));
   const figure = layout(480);
   figure.xaxis = dateAxis(name, data);
@@ -128,7 +128,7 @@ function hourlyCounts(bounds) {
   const after = Math.max(first + 1, Math.min(client.dates.length, Math.ceil((millis(bounds[1]) - client.origin) / DAY)));
   return {counts: client.prefix[after].map((count, hour) => count - client.prefix[first][hour]), first, after};
 }
-function updateHourly() {
+function updateHourly(renderedCounts) {
   const gd = $("hourly-chart");
   if (!state.hourly || !gd.layout) return;
   const bounds = gd.layout.xaxis2.range;
@@ -139,7 +139,10 @@ function updateHourly() {
   gd.dataset.end = state.hourly.dates[after - 1];
   gd.dataset.count = total;
   state.viewports.hourly = bounds.map(value => iso(millis(value)));
-  Plotly.restyle(gd, {y: [counts]}, [0]);
+  // 首次绘制已设置柱高，只有实际显示范围改变了统计结果才需要修正。
+  if (!renderedCounts || counts.some((value, hour) => value !== renderedCounts[hour])) {
+    Plotly.restyle(gd, {y: [counts]}, [0]);
+  }
 }
 function setViewport(name, value) {
   const data = state.data?.charts[name];
@@ -224,7 +227,7 @@ async function renderHourly(data) {
   await Plotly.react(gd, traces, figure, {responsive: true, displaylogo: false, displayModeBar: false, scrollZoom: false, doubleClick: false});
   if (serial !== state.analysisSerial) return;
   wireHourly(gd);
-  updateHourly();
+  updateHourly(counts);
 }
 async function renderHeatmap(data) {
   const figure = layout(330);

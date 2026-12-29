@@ -30,7 +30,7 @@
         <div class="settings-content">
           <strong>下次打开时记住</strong>
           <label><input id="remember-theme" type="checkbox">主题</label>
-          <label><input id="remember-contact" type="checkbox">联系人</label>
+          <label><input id="remember-contact" type="checkbox">好友或群聊</label>
           <label><input id="remember-dates" type="checkbox">日期范围</label>
           <label><input id="remember-viewports" type="checkbox">图表缩放</label>
           <p class="muted small">以上选项默认关闭；跟随开关和忽略词会自动保存在本机。</p>
@@ -100,6 +100,7 @@
 
     <nav class="page-nav" aria-label="页内导航">
       <a href="#overview" data-nav-target="overview">概况</a>
+      <a href="#group-members" id="member-link" data-nav-target="group-members" hidden>发言榜</a>
       <a href="#history" id="calendar-link" data-nav-target="history">日历</a>
       <a href="#trends" data-nav-target="trends">趋势</a>
       <a href="#text-statistics" data-nav-target="text-statistics">文字统计</a>
@@ -108,8 +109,12 @@
 
     <div class="contact-panel">
       <div class="contact-list-options">
-        <label class="switch"><input id="contacts-with-messages" type="checkbox">只看有聊天记录的好友</label>
-        <label>排序<select id="contact-sort"><option value="recent">最近聊天</option><option value="name">备注 / 昵称</option></select></label>
+        <div class="conversation-switch" role="group" aria-label="会话类型">
+          <button type="button" id="select-friends" aria-pressed="true">好友</button>
+          <button type="button" id="select-groups" aria-pressed="false">群聊</button>
+        </div>
+        <label class="switch"><input id="contacts-with-messages" type="checkbox">只看有聊天记录的会话</label>
+        <label>排序<select id="contact-sort"><option value="recent">最近聊天</option><option value="name" id="sort-by-name">备注 / 昵称</option></select></label>
       </div>
       <div id="contact-picker" class="contact-picker">
         <label id="contact-label" for="contact-search">联系人</label>
@@ -145,7 +150,7 @@
         <div class="date-controls" data-range="global">
           <label>起始日期<input id="global-start" type="date" min="1970-01-01"></label>
           <label>结束日期<input id="global-end" type="date" min="1970-01-01"></label>
-          <button type="button" data-select-dates="global" title="选择该联系人全部可读取日期，并同步所有图表">全选</button>
+          <button type="button" data-select-dates="global" title="选择当前会话全部可读取日期，并同步所有图表">全选</button>
         </div>
         <div class="quick-ranges" aria-label="快捷日期">
           <button type="button" data-quick-days="7">最近 7 天</button>
@@ -155,6 +160,16 @@
         <div id="metrics" class="metrics"></div>
         <div id="peak-metrics" class="metrics two"></div>
         <p id="sender-note" class="muted small"></p>
+      </section>
+
+      <section id="group-members" class="section" hidden>
+        <div class="range-heading">
+          <h2>群成员发言榜</h2>
+          <span id="member-count"></span>
+        </div>
+        <p class="hint">按统一日期统计。发言人数包含自己，占比按已识别成员的消息总数计算。系统消息和未识别消息不参与排名。</p>
+        <div id="member-table" class="table-wrap"></div>
+        <button id="member-toggle" class="disclosure-button" type="button" aria-expanded="false" aria-controls="member-table" hidden></button>
       </section>
 
       <section id="history" class="section">
@@ -187,14 +202,14 @@
           <h2>每日消息趋势</h2>
           <label class="switch"><input id="follow-daily" type="checkbox" data-follow-latest="daily">跟随最新日期</label>
         </div>
-        <div class="date-controls" data-range="daily"><label>起始日期<input id="daily-start" type="date" min="1970-01-01"></label><label>结束日期<input id="daily-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="daily" title="选择该联系人全部可读取日期，只更新本图">全选</button></div>
+        <div class="date-controls" data-range="daily"><label>起始日期<input id="daily-start" type="date" min="1970-01-01"></label><label>结束日期<input id="daily-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="daily" title="选择当前会话全部可读取日期，只更新本图">全选</button></div>
         <p id="daily-count" class="hint"></p>
         <div id="activity-note"></div>
         <div class="chart-actions"><button data-viewport="daily" data-range-action="recent">最近一个月</button><button data-viewport="daily" data-range-action="all">显示全部</button></div>
         <div id="daily-chart" class="chart"></div>
         <p class="hint">点击折线上的点查看当天详情。滚轮缩放，拖动平移，点击图例中的“高活跃”可隐藏区间。</p>
         <details class="explain"><summary>高活跃区间怎么算？</summary>
-          <p>按七日平均消息量，在当前范围内找出持续高于平常水平、且至少三天较活跃的一段；有多段时取双方消息最多的一段。它只表示聊天热度。</p>
+          <p>按七日平均消息量，在当前范围内找出持续高于平常水平、且至少三天较活跃的一段。有多段时取已识别发言者消息最多的一段。</p>
         </details>
       </section>
 
@@ -203,7 +218,7 @@
           <h2>累计消息量</h2>
           <label class="switch"><input id="follow-cumulative" type="checkbox" data-follow-latest="cumulative">跟随最新日期</label>
         </div>
-        <div class="date-controls" data-range="cumulative"><label>起始日期<input id="cumulative-start" type="date" min="1970-01-01"></label><label>结束日期<input id="cumulative-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="cumulative" title="选择该联系人全部可读取日期，只更新本图">全选</button></div>
+        <div class="date-controls" data-range="cumulative"><label>起始日期<input id="cumulative-start" type="date" min="1970-01-01"></label><label>结束日期<input id="cumulative-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="cumulative" title="选择当前会话全部可读取日期，只更新本图">全选</button></div>
         <p id="cumulative-count" class="hint"></p>
         <p class="hint">从最早记录累计，筛选和缩放不会重新归零。点击折线上的点查看当天新增的消息。</p>
         <div class="chart-actions"><button data-viewport="cumulative" data-range-action="recent">最近一个月</button><button data-viewport="cumulative" data-range-action="all">显示全部</button></div>
@@ -215,7 +230,7 @@
           <h2>24 小时分布</h2>
           <label class="switch"><input id="follow-hourly" type="checkbox" data-follow-latest="hourly">跟随最新日期</label>
         </div>
-        <div class="date-controls" data-range="hourly"><label>起始日期<input id="hourly-start" type="date" min="1970-01-01"></label><label>结束日期<input id="hourly-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="hourly" title="选择该联系人全部可读取日期，只更新本图">全选</button></div>
+        <div class="date-controls" data-range="hourly"><label>起始日期<input id="hourly-start" type="date" min="1970-01-01"></label><label>结束日期<input id="hourly-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="hourly" title="选择当前会话全部可读取日期，只更新本图">全选</button></div>
         <p id="hourly-count" class="hint"></p>
         <div class="chart-actions"><span id="hourly-visible" class="small"></span><button data-viewport="hourly" data-range-action="recent">最近一个月</button><button data-viewport="hourly" data-range-action="all">显示全部</button></div>
         <div id="hourly-chart" class="chart"></div>
@@ -227,14 +242,14 @@
           <h2>星期 × 小时</h2>
           <label class="switch"><input id="follow-heatmap" type="checkbox" data-follow-latest="heatmap">跟随最新日期</label>
         </div>
-        <div class="date-controls" data-range="heatmap"><label>起始日期<input id="heatmap-start" type="date" min="1970-01-01"></label><label>结束日期<input id="heatmap-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="heatmap" title="选择该联系人全部可读取日期，只更新本图">全选</button></div>
+        <div class="date-controls" data-range="heatmap"><label>起始日期<input id="heatmap-start" type="date" min="1970-01-01"></label><label>结束日期<input id="heatmap-end" type="date" min="1970-01-01"></label><button type="button" data-select-dates="heatmap" title="选择当前会话全部可读取日期，只更新本图">全选</button></div>
         <p id="heatmap-count" class="hint"></p>
         <div id="heatmap-chart" class="chart"></div>
       </section>
 
       <section id="text-statistics" class="section">
         <h2>文字统计</h2>
-        <p class="hint">统计全部历史，不受日期影响；只计双方文字正文，排除系统、拍一拍和非文字消息。</p>
+        <p class="hint">统计全部历史，不受日期影响。只计已识别发送者的文字正文，排除系统、拍一拍和非文字消息。</p>
         <div id="text-metrics" class="metrics three"></div>
         <p class="hint">汉字数只计汉字；字符数包含标点、表情和正文空白。</p>
         <h3>高频词 · 前 10</h3>
@@ -242,7 +257,7 @@
         <div id="text-warning" class="warning-box" role="status" hidden></div>
         <div id="word-table" class="table-wrap"></div>
         <details class="inline-details"><summary>已忽略的词 <span id="ignored-word-count" class="muted small"></span></summary>
-          <p class="hint">保存在本机，对所有联系人生效。</p>
+          <p class="hint">保存在本机，对所有好友和群聊生效。</p>
           <div id="ignored-word-list" class="ignored-words"></div>
         </details>
       </section>
@@ -268,7 +283,7 @@
       <div id="day-hours"></div>
       <h3>消息类型</h3>
       <div id="day-types" class="table-wrap"></div>
-      <p class="hint">类型统计不含系统、位置和名片。字数只计双方文字正文，不含拍一拍。</p>
+      <p class="hint">类型统计不含系统、位置和名片。字数只计已识别发送者的文字正文，不含拍一拍。</p>
     </div>
   </dialog>
   <footer>分析副本含聊天记录和密钥，请勿分享或云同步</footer>

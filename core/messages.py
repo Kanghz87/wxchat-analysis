@@ -7,6 +7,7 @@ import sqlite3
 
 import pandas as pd
 
+from core.contacts import is_group
 from core.sqlite_utils import open_readonly
 from core.text import decode_blob_text
 from core.logging_utils import log_failure
@@ -76,6 +77,18 @@ def contact_activity(
     return latest
 
 
+def group_usernames(databases: Sequence[Path]) -> set[str]:
+    """补充未保存到通讯录、但可在消息分片中识别的群。"""
+    groups = set()
+    for database in databases:
+        with closing(open_readonly(database)) as connection:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info("Name2Id")')}
+            if "user_name" in columns:
+                rows = connection.execute("SELECT user_name FROM Name2Id WHERE user_name GLOB '*@chatroom'")
+                groups.update(row[0] for row in rows if is_group(row[0]))
+    return groups
+
+
 def sender_mapping(connection: sqlite3.Connection, usernames: Sequence[str] | None = None) -> dict[int, str]:
     """real_sender_id 对应当前分片 Name2Id 的 rowid，不是固定的收发方向。"""
     columns = {row[1] for row in connection.execute('PRAGMA table_info("Name2Id")')}
@@ -113,11 +126,31 @@ def classify_sender(sender_id: int, local_type: int, mapping: dict[int, str], us
     return "未识别"
 
 
+def group_sender(member: str | None, kind: str, self_username: str | None) -> tuple[str, str | None]:
+    """方向列沿用已有统计口径，成员按各分片核实的 username 区分。"""
+    if kind in ("系统消息", "系统通知"):
+        return "系统", None
+    if not member or not member.strip() or is_group(member):
+        return "未识别", None
+    return ("我" if member == self_username else "对方"), member
+
+
+def _group_text(text: str, member: str) -> str:
+    # 只去掉与分片发送者一致的群消息前缀，保留正文中的昵称和冒号。
+    for separator in (":\n", ":\r\n"):
+        prefix = member + separator
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return text
+
+
 def load_messages(
     databases: Sequence[Path], username: str, self_username: str | None = None, *, as_of: date | None = None,
 ) -> pd.DataFrame:
     table = conversation_table(username)
     today = as_of or date.today()
+    group = is_group(username)
+    members = []
     participants = (username, self_username) if self_username else (username,)
     records = []
     warnings = []
@@ -132,7 +165,7 @@ def load_messages(
                 if missing:
                     warnings.append(f"{database.name} 会话表缺少 {', '.join(sorted(missing))}，已跳过该分片，统计不完整。")
                     continue
-                mapping = sender_mapping(connection, participants)
+                mapping = sender_mapping(connection, None if group else participants)
                 if not mapping:
                     warnings.append(f"{database.name} 缺少有效发送者映射，无法确认的发送者会标记为“未识别”。")
                 # 用 NULL 补齐缺失的可选列，各分片可以按同一个顺序解包。
@@ -150,10 +183,19 @@ def load_messages(
                         continue
                     content = ""
                     kind = message_type_label(local_type)
+                    if group:
+                        sender, member = group_sender(mapping.get(sender_id), kind, self_username)
+                        members.append(member)
+                    else:
+                        sender = classify_sender(sender_id, local_type, mapping, username, self_username)
+                        member = None
                     is_reference = local_type == REFERENCE_TYPE
                     if local_type == 1:
                         plain = decode_blob_text(message)
                         compressed = decode_blob_text(compressed_message)
+                        if member:
+                            plain = _group_text(plain, member)
+                            compressed = _group_text(compressed, member)
                         content = compressed if len(compressed) > len(plain) else plain
                         undecoded += not bool(content)
                     elif local_type in (REFERENCE_TYPE, 49):
@@ -164,7 +206,6 @@ def load_messages(
                         elif is_reference:
                             kind = "其他"
                             unparsed_replies += 1
-                    sender = classify_sender(sender_id, local_type, mapping, username, self_username)
                     unknown_senders += sender == "未识别"
                     records.append((
                         timestamp, day, timestamp.hour, timestamp.weekday(), sender, local_type,
@@ -175,6 +216,9 @@ def load_messages(
             warnings.append(f"{database.name} 读取失败，统计不完整；请重新初始化。")
     frame = pd.DataFrame.from_records(records, columns=FRAME_COLUMNS)
     del records
+    if group:
+        frame["member"] = members
+        del members
     frame["timestamp"] = pd.to_datetime(frame["timestamp"])
     if not frame.empty:
         frame = frame.sort_values(["timestamp", "sort_seq", "source_db", "local_id"], kind="stable", ignore_index=True)
@@ -185,7 +229,7 @@ def load_messages(
     if undecoded:
         warnings.append(f"{undecoded} 条文字消息未能解析正文；已计入消息数量，不列入最长文字消息。")
     if unknown_senders:
-        warnings.append(f"{unknown_senders} 条消息未能确认发送者；标记为“未识别”，计入总消息，但不计入我或对方发送数量。")
+        warnings.append(f"{unknown_senders} 条消息未能确认发送者，已标记为“未识别”。计入总消息，不计入个人发送数量。")
     if unparsed_replies:
         warnings.append(f"{unparsed_replies} 条引用回复正文未能解析；已计入引用次数，消息类型归为“其他”。")
     frame.attrs["warnings"] = warnings

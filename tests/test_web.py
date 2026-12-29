@@ -1,5 +1,5 @@
 """HTML 接口与偏好的最小回归，仅使用合成数据库。"""
-from datetime import date
+from datetime import date, datetime
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
@@ -12,12 +12,15 @@ import unittest
 from unittest.mock import patch
 
 import pandas as pd
+import zstandard
 
 from tests import test_core as fixtures
 from analysis.basic import chat_history, longest_text
 from analysis.text_stats import text_statistics
 from core.errors import UserError
 from core.messages import conversation_table, resolve_self_username
+from core.message_types import REFERENCE_TYPE
+from web.data import analysis_data
 from web.preferences import Preferences
 from web.server import create_app
 from web.service import Service
@@ -83,6 +86,80 @@ class WebTests(unittest.TestCase):
             connection.commit()
         self.service._activate(verify=False)
         self.assertEqual(self.client.get("/api/contacts").get_json(), {"contacts": []})
+
+    def make_groups(self):
+        plain = self.root / "active" / "decrypted"
+        with closing(sqlite3.connect(plain / "contact.db")) as connection:
+            connection.executemany("INSERT INTO contact VALUES (?, ?, ?, ?)", [
+                ("team@chatroom", "演示群", "小组", 2), ("empty@chatroom", "空群", "", 2),
+                ("member_a", "同名", "", 3), ("member_b", "同名", "", 3),
+            ])
+            connection.commit()
+        table = conversation_table("team@chatroom")
+        compressed = zstandard.ZstdCompressor().compress("member_a:\r\n合成群聊消息".encode())
+        reply = "synthetic_self:\n<msg><appmsg><title>回复</title><type>57</type></appmsg></msg>"
+        shards = [
+            [(1, 41, "member_a:\n你好", None), (3, 42, "", None), (1, 3, "我在", None),
+             (10000, 41, "系统通知", None), (1, 999, "未识别正文", None), (3, 27, "", None)],
+            [(1, 42, "", compressed), (3, 42, "", None), (REFERENCE_TYPE, 17, reply, None)],
+        ]
+        for index, messages in enumerate(shards):
+            with closing(sqlite3.connect(plain / f"message_{index}.db")) as connection:
+                connection.executemany("INSERT INTO Name2Id (rowid, user_name) VALUES (?, ?)", [
+                    (27, "team@chatroom"), (41 + index, "member_a"), (42 - index, "member_b"),
+                ])
+                timestamp = int(datetime(2024, 5, 1 + index, 12).timestamp())
+                connection.execute(f'CREATE TABLE "{table}" (local_type, real_sender_id, message_content, compress_content, create_time)')
+                connection.executemany(f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?)',
+                                       [(*row, timestamp + n) for n, row in enumerate(messages)])
+                if index == 0:
+                    connection.execute("INSERT INTO Name2Id (user_name) VALUES ('extra@chatroom')")
+                    extra = conversation_table("extra@chatroom")
+                    connection.execute(f'CREATE TABLE "{extra}" AS SELECT * FROM "{table}" WHERE real_sender_id = 999')
+                connection.commit()
+        self.service._activate(verify=False)
+
+    def test_groups_are_separate_from_friends_and_can_have_no_known_speakers(self):
+        self.make_groups()
+        friends = self.client.get("/api/contacts").get_json()["contacts"]
+        self.assertEqual([person["username"] for person in friends], ["synthetic_user"])
+        groups = self.client.get("/api/contacts?kind=group").get_json()["contacts"]
+        by_id = {group["username"]: group for group in groups}
+        self.assertEqual(set(by_id), {"team@chatroom", "empty@chatroom", "extra@chatroom"})
+        self.assertEqual(by_id["team@chatroom"]["display_name"], "小组")
+        self.assertIn("演示群", by_id["team@chatroom"]["label"])
+        self.assertEqual(by_id["team@chatroom"]["last_message_time"], "2024-05-02T12:00:02")
+        self.assertFalse(by_id["empty@chatroom"]["has_messages"])
+        for username, total in [("empty@chatroom", 0), ("extra@chatroom", 1)]:
+            result = self.service.analyze({"username": username, "part": "overview"})
+            self.assertEqual(result["metrics"]["total"], total)
+            self.assertEqual(result["group"], {"speakers": 0, "ranking": []})
+        self.assertNotIn("group", self.service.analyze({"username": "synthetic_user", "part": "overview"}))
+
+    def test_group_ranking_uses_verified_members_and_global_dates(self):
+        self.make_groups()
+        query = {"username": "team@chatroom"}
+        result = self.client.post("/api/analysis", json=query).get_json()
+        metrics = result["metrics"]
+        self.assertEqual((metrics["total"], metrics["mine"], metrics["other"]), (9, 2, 4))
+        self.assertEqual((result["system_count"], result["unknown_count"]), (1, 2))
+        self.assertEqual(result["group"]["speakers"], 3)
+        rows = result["group"]["ranking"]
+        self.assertEqual([(row["成员"], row["消息数量"], row["活跃天数"]) for row in rows],
+                         [("同名（member_a）", 3, 2), ("我", 2, 2), ("同名（member_b）", 1, 1)])
+        self.assertEqual(rows[0]["占比"], 50)
+        self.assertEqual(result["charts"]["daily"]["counts"], {"我": [1, 1], "对方": [2, 2], "总计": [6, 3]})
+        self.assertEqual(result["longest"][0]["内容"], "合成群聊消息")
+        self.assertEqual(result["longest"][0]["发送者"], rows[0]["成员"])
+        self.assertEqual(result["text_stats"]["total"]["all_chars"], 12)
+        second = {"start": "2024-05-02", "end": "2024-05-02"}
+        data = self.service.analyze({**query, "part": "overview", "global": second,
+                                     "charts": {"daily": {"start": "2024-05-01", "end": "2024-05-01"}}})
+        self.assertEqual(data["group"]["speakers"], 2)
+        self.assertEqual(data["group"]["ranking"][0]["消息数量"], 2)
+        self.assertEqual(data["charts"]["daily"]["count"], 6)
+        self.assertEqual(data["charts"]["cumulative"]["counts"]["总计"], [9])
+        self.assertNotIn("合成群聊消息", str(data))
 
     def test_old_page_cannot_load_or_save_for_a_new_account(self):
         old = self.service.active_info["account"]
@@ -211,6 +288,18 @@ class WebTests(unittest.TestCase):
             self.assertEqual(full["text_stats"], text["text_stats"])
             self.assertEqual(full["charts"], overview["charts"])
             calculate.assert_called_once()
+
+    def test_independent_date_ranges_match_for_sorted_and_unsorted_messages(self):
+        first = {"start": "2026-09-01", "end": "2026-09-01"}
+        last = {"start": "2026-09-02", "end": "2026-09-02"}
+        query = {"username": "synthetic_user", "part": "overview", "global": last,
+                 "charts": {"daily": first, "heatmap": first, "hourly": last}}
+        expected = self.service.analyze(query)
+        expected.pop("data_version")
+        _, frame, shards = self.service.message_cache
+        self.assertEqual(analysis_data(frame.iloc[[2, 0, 3, 1]], query, shards), expected)
+        self.assertEqual(expected["charts"]["daily"]["dates"], [first["start"]])
+        self.assertEqual(expected["charts"]["cumulative"]["counts"]["总计"], [4])
 
     def test_one_chart_matches_overview_without_other_sections(self):
         query = {"username": "synthetic_user", "part": "overview"}

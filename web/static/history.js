@@ -121,7 +121,7 @@ async function showDay(day) {
       return;
     }
     status.textContent = "";
-    metric("day-metrics", [["总消息", "total", "total"], ["我发送", "mine", "me"], ["对方发送", "other", "other"]]
+    metric("day-metrics", [["总消息", "total", "total"], ["我发送", "mine", "me"], [otherLabel() + "发送", "other", "other"]]
       .map(([label, field, scope]) => {
         const chars = data.characters[scope];
         return [label, number(data.metrics[field]), number(chars.chinese_chars) + " 个汉字 · " + number(chars.all_chars) + " 个字符"];
